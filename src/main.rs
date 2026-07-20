@@ -12,6 +12,7 @@ use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 use tokio::time::{Duration, sleep};
 use tower_http::trace::TraceLayer;
+use chrono::{DateTime, Utc};
 use tracing::{info, warn};
 
 #[derive(Clone, Serialize)]
@@ -611,7 +612,7 @@ fn categorize(s: &Story) -> String {
         return "Technology".into();
     }
 
-    s.source_name.clone()
+    "General".into()
 }
 
 fn cat_color(cat: &str) -> (&'static str, &'static str) {
@@ -751,6 +752,79 @@ async fn refresh(state: &AppState) {
     info!("Loaded {} stories", state.stories.lock().unwrap().len());
 }
 
+fn relevance_score(s: &Story) -> i64 {
+    let mut score = 0i64;
+
+    // Freshness (strong signal)
+    if let Some(d) = &s.pub_date {
+        if let Ok(dt) = DateTime::parse_from_rfc2822(d) {
+            let age_hours = Utc::now().signed_duration_since(dt.with_timezone(&Utc)).num_hours();
+            if age_hours <= 0 {
+                score += 420;
+            } else if age_hours <= 6 {
+                score += 360;
+            } else if age_hours <= 24 {
+                score += 280;
+            } else if age_hours <= 48 {
+                score += 180;
+            } else if age_hours <= 96 {
+                score += 90;
+            }
+        } else {
+            score += 40;
+        }
+    }
+
+    // Content quality / completeness
+    if s.image_url.is_some() {
+        score += 30;
+    }
+    if s.fetched_body.as_ref().map(|b| b.len()).unwrap_or(0) > 1200 {
+        score += 25;
+    }
+    if s.description.as_ref().map(|d| d.len()).unwrap_or(0) > 140 {
+        score += 15;
+    }
+    if s.content.as_ref().map(|c| c.len()).unwrap_or(0) > 200 {
+        score += 15;
+    }
+
+    // Category weighting (light touch)
+    score += match s.category.as_str() {
+        "World" | "Politics" => 25,
+        "Business" | "Technology" => 18,
+        "Science" | "Health" | "Environment" => 14,
+        _ => 8,
+    };
+
+    // Keyword boost
+    let text = format!(
+        "{} {} {}",
+        s.title.to_lowercase(),
+        s.description.as_deref().unwrap_or("").to_lowercase(),
+        s.content.as_deref().unwrap_or("").to_lowercase()
+    );
+    for kw in [
+        "breaking",
+        "election",
+        "war",
+        "conflict",
+        "inflation",
+        "interest rate",
+        "artificial intelligence",
+        "cybersecurity",
+        "climate",
+        "nasa",
+        "public health",
+    ] {
+        if text.contains(kw) {
+            score += 8;
+        }
+    }
+
+    score
+}
+
 fn render_index(stories: &[Story], cats: &[String], current: &str) -> Html<String> {
     let mut groups: HashMap<String, Vec<&Story>> = HashMap::new();
     for s in stories {
@@ -765,7 +839,7 @@ fn render_index(stories: &[Story], cats: &[String], current: &str) -> Html<Strin
         "tab"
     };
     let mut tabs = format!(
-        "<button class=\"{active}\" onclick=\"go('All')\">All</button>",
+        "<a class=\"{active}\" href=\"/\">All</a>",
         active = active_all
     );
     for c in cats {
@@ -774,57 +848,56 @@ fn render_index(stories: &[Story], cats: &[String], current: &str) -> Html<Strin
         } else {
             "tab"
         };
+        let cat_q = c.replace(' ', "%20");
         tabs.push_str(&format!(
-            "<button class=\"{a}\" onclick=\"go('{c}')\">{n}</button>",
+            "<a class=\"{a}\" href=\"/?category={q}\">{n}</a>",
             a = a,
-            c = esc(c),
+            q = cat_q,
             n = esc(c)
         ));
     }
 
+    let mut ranked: Vec<&Story> = stories.iter().collect();
+    ranked.sort_by(|a, b| {
+        relevance_score(b)
+            .cmp(&relevance_score(a))
+            .then_with(|| b.pub_date.cmp(&a.pub_date))
+    });
+
     let mut cards = String::new();
-    for group in sorted {
-        let (color, bg) = cat_color(&group[0].category);
-        for s in group {
-            // Use RSS image if available, otherwise set up lazy loading
-            let img_placeholder = if let Some(ref url) = s.image_url {
-                format!(
-                    "<img class=\"ci\" src=\"{u}\" loading=\"lazy\">",
-                    u = esc(url)
-                )
-            } else {
-                // Empty placeholder - will be filled with article image via lazy load
-                format!(
-                    "<img class=\"ci lazy-img\" data-link=\"{link}\">",
-                    link = esc(&s.link)
-                )
-            };
-            let desc = s
-                .description
-                .as_deref()
-                .map(|d| d.chars().take(200).collect::<String>())
-                .unwrap_or_default();
-            let title = s.title.chars().take(140).collect::<String>();
-            let date = s
-                .pub_date
-                .as_deref()
-                .unwrap_or("Recently")
-                .chars()
-                .take(30)
-                .collect::<String>();
-            cards.push_str(&format!(
-                "<a class=\"card\" href=\"/article/{slug}\">{img_placeholder}<div class=\"cb\"><span class=\"cs\">{src}</span><h2 class=\"ct\">{ttl}</h2><p class=\"cd\">{desc}</p><div class=\"cf\"><span class=\"tag\" style=\"background:{bg};color:{c};\">{cat}</span><span>{date}</span></div></div></a>",
-                slug = s.slug(),
-                img_placeholder = img_placeholder,
-                src = esc(&s.source_name),
-                ttl = esc(&title),
-                desc = esc(&desc),
-                bg = bg,
-                c = color,
-                cat = esc(&s.category),
-                date = esc(&date)
-            ));
-        }
+    for s in ranked {
+        let (color, bg) = cat_color(&s.category);
+        let img_placeholder = if let Some(ref url) = s.image_url {
+            format!("<img class=\"ci\" src=\"{u}\" loading=\"lazy\">", u = esc(url))
+        } else {
+            format!("<img class=\"ci lazy-img\" data-link=\"{link}\">", link = esc(&s.link))
+        };
+        let desc = s
+            .description
+            .as_deref()
+            .map(|d| d.chars().take(200).collect::<String>())
+            .unwrap_or_default();
+        let title = s.title.chars().take(140).collect::<String>();
+        let date = s
+            .pub_date
+            .as_deref()
+            .unwrap_or("Recently")
+            .chars()
+            .take(30)
+            .collect::<String>();
+
+        cards.push_str(&format!(
+            "<a class=\"card\" href=\"/article/{slug}\">{img_placeholder}<div class=\"cb\"><span class=\"cs\">{src}</span><h2 class=\"ct\">{ttl}</h2><p class=\"cd\">{desc}</p><div class=\"cf\"><span class=\"tag\" style=\"background:{bg};color:{c};\">{cat}</span><span>{date}</span></div></div></a>",
+            slug = s.slug(),
+            img_placeholder = img_placeholder,
+            src = esc(&s.source_name),
+            ttl = esc(&title),
+            desc = esc(&desc),
+            bg = bg,
+            c = color,
+            cat = esc(&s.category),
+            date = esc(&date)
+        ));
     }
 
     let body_content = if cards.is_empty() {
@@ -834,54 +907,73 @@ fn render_index(stories: &[Story], cats: &[String], current: &str) -> Html<Strin
         format!("<div class=\"grid\">{}</div>", cards)
     };
     let css = make_css();
-    let page_js = format!(
-        r#"function go(c){{var u=c==='All'?'/':'/'+c;document.body.setAttribute('hx-get',u);htmx.ajax('GET',u)}}
-document.addEventListener('DOMContentLoaded', function() {{
-    // Lazy load article images using Intersection Observer
+    let page_js = r#"document.addEventListener('DOMContentLoaded', function() {
     let lazyImages = document.querySelectorAll('.lazy-img');
     if (lazyImages.length === 0) return;
 
     let imageCache = new Map();
 
-    async function loadImage(imgEl) {{
+    async function loadImage(imgEl) {
         let link = imgEl.dataset.link;
-        if (imageCache.has(link)) {{
+        if (imageCache.has(link)) {
             imgEl.src = imageCache.get(link);
             return;
-        }}
-        // Fetch article and extract image
-        try {{
+        }
+        try {
             let resp = await fetch('/article/image?link=' + encodeURIComponent(link));
             if (!resp.ok) return;
             let data = await resp.json();
-            if (data.url) {{
+            if (data.url) {
                 imgEl.src = data.url;
-                imgEl.classList.add('loaded'); // Fade in
+                imgEl.classList.add('loaded');
                 imageCache.set(link, data.url);
-            }}
-        }} catch(e) {{
+            }
+        } catch(e) {
             console.warn('Failed to load article image:', e);
-        }}
-    }}
+        }
+    }
 
-    let observer = new IntersectionObserver((entries) => {{
-        entries.forEach(entry => {{
-            if (entry.isIntersecting) {{
+    let observer = new IntersectionObserver((entries) => {
+        entries.forEach(entry => {
+            if (entry.isIntersecting) {
                 loadImage(entry.target);
                 observer.unobserve(entry.target);
-            }}
-        }});
-    }}, {{ rootMargin: '100px' }});
+            }
+        });
+    }, { rootMargin: '100px' });
 
     lazyImages.forEach(img => observer.observe(img));
-}});
-function doRefresh(c){{var isAll=(!c||c==='all'||c==='All');var u=isAll?'/refresh':('/refresh?category='+encodeURIComponent(c));document.body.setAttribute('hx-get',u);htmx.ajax('GET',u)}}
-function applyTheme(){{var v=localStorage.getItem('darkMode');if(v==='true'||(v===null&&window.matchMedia('(prefers-color-scheme: dark)').matches)){{document.documentElement.classList.add('dark-mode')}}else{{document.documentElement.classList.remove('dark-mode')}}}}
-function toggleTheme(){{var dark=document.documentElement.classList.toggle('dark-mode');localStorage.setItem('darkMode',dark?'true':'false');var b=document.getElementById('theme-btn');if(b){{b.textContent=dark?'☀ Light':'☾ Dark';}}}}
-applyTheme();window.addEventListener('load',function(){{var b=document.getElementById('theme-btn');if(b){{b.textContent=document.documentElement.classList.contains('dark-mode')?'☀ Light':'☾ Dark';}}}});"#,
-    );
+});
+
+function doRefresh(c){
+    var isAll = (!c || c==='all' || c==='All');
+    var u = isAll ? '/refresh' : ('/refresh?category=' + encodeURIComponent(c));
+    window.location.assign(u);
+}
+
+function applyTheme(){
+    var v=localStorage.getItem('darkMode');
+    if(v==='true'||(v===null&&window.matchMedia('(prefers-color-scheme: dark)').matches)){
+        document.documentElement.classList.add('dark-mode');
+    } else {
+        document.documentElement.classList.remove('dark-mode');
+    }
+}
+
+function toggleTheme(){
+    var dark=document.documentElement.classList.toggle('dark-mode');
+    localStorage.setItem('darkMode',dark?'true':'false');
+    var b=document.getElementById('theme-btn');
+    if(b){ b.textContent=dark?'☀ Light':'☾ Dark'; }
+}
+
+applyTheme();
+window.addEventListener('load',function(){
+    var b=document.getElementById('theme-btn');
+    if(b){ b.textContent=document.documentElement.classList.contains('dark-mode')?'☀ Light':'☾ Dark'; }
+});"#;
     Html(format!(
-        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0\"><title>News</title><script src=\"https://unpkg.com/htmx.org@2.0.4\"></script><style>{}</style><script>{}</script></head><body hx-get=\"/\" hx-target=\"body\" hx-swap=\"outerHTML\"><nav class=\"topbar\"><div class=\"ti\"><a href=\"/\" class=\"logo\">News<i>.</i></a><div style=\"display:flex;gap:8px;align-items:center;\"><button id=\"theme-btn\" class=\"ctrl-btn\" onclick=\"toggleTheme()\">☾ Dark</button><button onclick=\"doRefresh('{current}')\" class=\"ctrl-btn\">⟳ Refresh</button></div></div></nav><div class=\"tabs\"><div class=\"tbi\">{}</div></div><div class=\"main\">{}</div><footer>News Aggregator — Stories from around the web.</footer></body></html>",
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0\"><title>News</title><script src=\"https://unpkg.com/htmx.org@2.0.4\"></script><style>{}</style><script>{}</script></head><body><nav class=\"topbar\"><div class=\"ti\"><a href=\"/\" class=\"logo\">News<i>.</i></a><div style=\"display:flex;gap:8px;align-items:center;\"><button id=\"theme-btn\" class=\"ctrl-btn\" onclick=\"toggleTheme()\">☾ Dark</button><button onclick=\"doRefresh('{current}')\" class=\"ctrl-btn\">⟳ Refresh</button></div></div></nav><div class=\"tabs\"><div class=\"tbi\">{}</div></div><div class=\"main\">{}</div><footer>News Aggregator — Stories from around the web.</footer></body></html>",
         css,
         page_js,
         tabs,
@@ -1120,7 +1212,7 @@ async fn fallback_handler(State(state): State<AppState>, Path(path): Path<String
                 *counts.entry(s.category.clone()).or_default() += 1;
             }
             let cats: Vec<String> = counts.into_iter().map(|(n, _)| n).collect();
-            render_index(&all.to_vec(), &cats, &path)
+            render_index(&all.to_vec(), &cats, "")
         }
     }
 }
