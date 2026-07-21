@@ -17,3 +17,4 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 scraper = "0.23"
 chrono = "0.4"
+feed-rs = "2.4"

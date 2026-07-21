@@ -637,30 +637,18 @@ struct FeedDef {
 }
 fn feed_defs() -> Vec<FeedDef> {
     vec![
-        FeedDef {
-            url: "https://rsshub.app/google/news/us",
-            name: "Google News",
-        },
-        FeedDef {
-            url: "https://www.bbc.co.uk/news/rss.xml",
-            name: "BBC News",
-        },
-        FeedDef {
-            url: "https://feeds.arstechnica.com/arstechnica/index",
-            name: "Ars Technica",
-        },
-        FeedDef {
-            url: "https://www.theverge.com/rss/index.xml",
-            name: "The Verge",
-        },
-        FeedDef {
-            url: "https://feeds.bbci.co.uk/news/world/rss.xml",
-            name: "BBC World",
-        },
-        FeedDef {
-            url: "https://feeds.feedburner.com/TechCrunch/",
-            name: "TechCrunch",
-        },
+        FeedDef { url: "https://www.bbc.co.uk/news/rss.xml", name: "BBC News" },
+        FeedDef { url: "https://feeds.arstechnica.com/arstechnica/index", name: "Ars Technica" },
+        FeedDef { url: "https://feeds.bbci.co.uk/news/world/rss.xml", name: "BBC World" },
+        FeedDef { url: "https://feeds.feedburner.com/TechCrunch/", name: "TechCrunch" },
+        // Additional publications
+        // Replaced failing sources with alternative stable feeds
+        FeedDef { url: "https://www.cbsnews.com/latest/rss/main", name: "CBS News" },
+        FeedDef { url: "https://rss.nytimes.com/services/xml/rss/nyt/HomePage.xml", name: "NYTimes" },
+        FeedDef { url: "https://www.wired.com/feed/rss", name: "Wired" },
+        FeedDef { url: "https://www.theguardian.com/world/rss", name: "The Guardian" },
+        FeedDef { url: "https://feeds.npr.org/1001/rss.xml", name: "NPR" },
+        FeedDef { url: "https://www.aljazeera.com/xml/rss/all.xml", name: "Al Jazeera" },
     ]
 }
 

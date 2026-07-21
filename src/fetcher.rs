@@ -2,13 +2,22 @@ use crate::models::{FeedConfig, Story, categorize_story};
 use anyhow::Result;
 use rss::Channel;
 use std::time::Duration;
-use tracing::info;
+use tracing::{info, warn};
+
+// feed-rs for Atom/RSS resilience
+use feed_rs::parser;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub async fn fetch_all_feeds(feeds: &[FeedConfig], _category_filter: Option<&str>) -> Vec<Story> {
     let client = reqwest::Client::builder()
         .timeout(HTTP_TIMEOUT)
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36")
+        .default_headers({
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(reqwest::header::ACCEPT, "application/rss+xml, application/atom+xml, application/xml, text/xml, */*".parse().unwrap());
+            headers
+        })
         .build()
         .unwrap_or_default();
 
@@ -49,63 +58,157 @@ pub async fn fetch_all_feeds(feeds: &[FeedConfig], _category_filter: Option<&str
 async fn fetch_feed(client: &reqwest::Client, url: &str, source_name: &str) -> Result<Vec<Story>> {
     info!("Fetching feed: {}", source_name);
 
-    let resp = client.get(url).send().await?;
-    let body = resp.text().await?;
-
-    // Check if response is actually XML before parsing
-    let trimmed = body.trim();
-    if !trimmed.starts_with("<rss") && !trimmed.starts_with("<?xml") {
-        warn!(
-            "{}: Response does not look like RSS (first 100 chars: {:?})",
-            source_name,
-            &body[..body.len().min(100)]
-        );
-        return Ok(vec![]);
-    }
-
-    let channel = match Channel::parse(&body) {
-        Ok(ch) => ch,
-        Err(e) => {
-            warn!("RSS parse ({}): {e}", source_name);
-            return Ok(vec![]);
-        }
+    // per-source fallback URLs (try primary first, then fallbacks)
+    let fallbacks: Vec<&str> = match source_name {
+        "CNN" => vec![url, "https://rsshub.app/cnn/topstories"],
+        "The Verge" => vec![url, "https://rsshub.app/theverge"],
+        "Reuters" => vec![url, "https://rsshub.app/reuters/topNews"],
+        "Washington Post" => vec![url, "https://rsshub.app/washingtonpost/world"],
+        "Google News" => vec![url, "https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en"],
+        _ => vec![url],
     };
 
-    let stories: Vec<Story> = channel
-        .items()
-        .iter()
-        .take(15) // Limit to 15 items per feed
-        .filter_map(|item| {
-            if item.title().is_empty() {
-                return None;
+    for try_url in fallbacks {
+        // Add simple retry loop for transient network issues
+        let mut attempts = 0u8;
+        let mut body = String::new();
+        loop {
+            attempts += 1;
+            match client.get(try_url).send().await {
+                Ok(resp) => match resp.text().await {
+                    Ok(t) => {
+                        body = t;
+                        break;
+                    }
+                    Err(e) => {
+                        warn!("{}: error reading response body (attempt {}) from {}: {}", source_name, attempts, try_url, e);
+                    }
+                },
+                Err(e) => {
+                    warn!("{}: error sending request (attempt {}) to {}: {}", source_name, attempts, try_url, e);
+                }
             }
+            if attempts >= 3 {
+                warn!("{}: giving up after {} attempts for {}", source_name, attempts, try_url);
+                break;
+            }
+            // small backoff
+            tokio::time::sleep(Duration::from_millis(300 * u64::from(attempts))).await;
+        }
 
-            let description = item
-                .description()
-                .map(|d| strip_html(&d))
-                .or_else(|| item.content().map(|c| strip_html(&c)));
+        if body.is_empty() {
+            // try next fallback
+            continue;
+        }
 
-            let content = item.content().map(|c| strip_html(&c));
+        // Check if response contains XML-like content
+        let lowered = body.to_lowercase();
+        if !lowered.contains("<rss") && !lowered.contains("<?xml") && !lowered.contains("<feed") {
+            warn!("{} @ {}: Response does not look like RSS/Atom (first 200 chars: {:?})", source_name, try_url, &body[..body.len().min(200)]);
+            continue;
+        }
 
-            // Try to extract image from multiple sources
-            let image_url = extract_image_from_item(item);
+        // First try rss::Channel (RSS)
+        if let Ok(channel) = Channel::parse(&body) {
+            let stories: Vec<Story> = channel
+                .items()
+                .iter()
+                .take(15) // Limit to 15 items per feed
+                .filter_map(|item| {
+                    if item.title().is_empty() {
+                        return None;
+                    }
 
-            let published = item.pub_date().map(|d| format_published(d));
+                    let description = item
+                        .description()
+                        .map(|d| strip_html(&d))
+                        .or_else(|| item.content().map(|c| strip_html(&c)));
 
-            Some(Story {
-                title: sanitize_text(item.title()),
-                link: item.link().unwrap_or("#").to_string(),
-                description,
-                content,
-                image_url,
-                source_name: source_name.to_string(),
-                category: String::new(), // Filled in later by categorize_story
-                published,
-            })
-        })
-        .collect();
+                    let content = item.content().map(|c| strip_html(&c));
 
-    Ok(stories)
+                    // Try to extract image from multiple sources
+                    let image_url = extract_image_from_item(item);
+
+                    let published = item.pub_date().map(|d| format_published(d));
+
+                    Some(Story {
+                        title: sanitize_text(item.title()),
+                        link: item.link().unwrap_or("#").to_string(),
+                        description,
+                        content,
+                        image_url,
+                        source_name: source_name.to_string(),
+                        category: String::new(), // Filled in later by categorize_story
+                        published,
+                    })
+                })
+                .collect();
+
+            return Ok(stories);
+        }
+
+        // If rss::Channel parsing didn't run (or wasn't used), try Atom/other formats via feed-rs
+        match parser::parse(body.as_bytes()) {
+            Ok(feed) => {
+                let stories: Vec<Story> = feed
+                    .entries
+                    .iter()
+                    .take(15)
+                    .filter_map(|entry| {
+                        let title = entry
+                            .title
+                            .as_ref()
+                            .map(|t| t.content.clone())
+                            .unwrap_or_default();
+                        if title.trim().is_empty() {
+                            return None;
+                        }
+
+                        let link = entry
+                            .links
+                            .iter()
+                            .find(|l| l.rel.as_deref().unwrap_or("") == "alternate")
+                            .or_else(|| entry.links.first())
+                            .map(|l| l.href.clone())
+                            .unwrap_or_else(|| "#".to_string());
+
+                        let description = entry
+                            .summary
+                            .as_ref()
+                            .map(|s| strip_html(&s.content))
+                            .or_else(|| entry.content.first().and_then(|c| c.body.clone()).map(|b| strip_html(&b)));
+
+                        let content = entry
+                            .content
+                            .first()
+                            .and_then(|c| c.body.clone())
+                            .map(|b| strip_html(&b));
+
+                        let published = entry.published.map(|dt| dt.to_rfc2822());
+
+                        Some(Story {
+                            title: sanitize_text(&title),
+                            link,
+                            description,
+                            content,
+                            image_url: None,
+                            source_name: source_name.to_string(),
+                            category: String::new(),
+                            published,
+                        })
+                    })
+                    .collect();
+
+                return Ok(stories);
+            }
+            Err(e) => {
+                warn!("feed-rs parse ({} @ {}): {}", source_name, try_url, e);
+                continue;
+            }
+        }
+    }
+
+    Ok(vec![])
 }
 
 fn strip_html(html: &str) -> String {
