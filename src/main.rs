@@ -120,58 +120,77 @@ struct PageQuery {
 }
 
 const SETTINGS_COOKIE: &str = "news_reader_settings";
+const HIDDEN_SOURCES_COOKIE: &str = "news_reader_hidden_sources";
 
-#[derive(Deserialize)]
 struct ReaderSettings {
-    #[serde(default)]
     show_unsupported: bool,
-    #[serde(default)]
     open_unsupported: bool,
-}
-
-impl Default for ReaderSettings {
-    fn default() -> Self {
-        Self {
-            show_unsupported: true,
-            open_unsupported: false,
-        }
-    }
+    hidden_sources: HashSet<String>,
 }
 
 impl ReaderSettings {
     fn from_headers(headers: &HeaderMap) -> Self {
-        let value = headers
-            .get_all(header::COOKIE)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .flat_map(|value| value.split(';'))
-            .filter_map(|pair| pair.trim().split_once('='))
-            .find_map(|(name, value)| (name == SETTINGS_COOKIE).then_some(value));
-        match value {
-            Some("00") => Self {
-                show_unsupported: false,
-                open_unsupported: false,
-            },
-            Some("01") => Self {
-                show_unsupported: false,
-                open_unsupported: true,
-            },
-            Some("10") => Self::default(),
-            Some("11") => Self {
-                show_unsupported: true,
-                open_unsupported: true,
-            },
-            _ => Self::default(),
+        let preference = cookie_value(headers, SETTINGS_COOKIE);
+        let hidden_sources = cookie_value(headers, HIDDEN_SOURCES_COOKIE)
+            .and_then(|value| Url::parse(&format!("http://localhost/?{value}")).ok())
+            .map(|url| {
+                url.query_pairs()
+                    .filter(|(key, _)| key == "off")
+                    .map(|(_, name)| name.into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            show_unsupported: !matches!(preference, Some("00" | "01")),
+            open_unsupported: matches!(preference, Some("01" | "11")),
+            hidden_sources,
         }
     }
 
-    fn cookie(&self) -> String {
-        format!(
-            "{SETTINGS_COOKIE}={}{}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax",
-            u8::from(self.show_unsupported),
-            u8::from(self.open_unsupported),
-        )
+    fn source_enabled(&self, source: &str) -> bool {
+        !self.hidden_sources.contains(source)
     }
+
+    fn response_headers(&self) -> HeaderMap {
+        let preferences = format!(
+            "{}{}",
+            u8::from(self.show_unsupported),
+            u8::from(self.open_unsupported)
+        );
+        let mut url = Url::parse("http://localhost/").unwrap();
+        {
+            let mut query = url.query_pairs_mut();
+            for source in FEEDS
+                .iter()
+                .filter(|source| !self.source_enabled(source.name))
+            {
+                query.append_pair("off", source.name);
+            }
+        }
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            (SETTINGS_COOKIE, preferences.as_str()),
+            (HIDDEN_SOURCES_COOKIE, url.query().unwrap_or_default()),
+        ] {
+            let cookie =
+                format!("{name}={value}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax");
+            headers.append(
+                header::SET_COOKIE,
+                cookie.parse().expect("valid preferences cookie"),
+            );
+        }
+        headers
+    }
+}
+
+fn cookie_value<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find_map(|(name, value)| (name == key).then_some(value))
 }
 
 fn feed_url(category: Option<&str>, sort: StorySort) -> String {
@@ -1059,17 +1078,105 @@ fn time_tag(date: DateTime<Utc>) -> String {
     )
 }
 
-fn settings_menu(query: &PageQuery, settings: &ReaderSettings) -> String {
-    let destination = feed_url(query.category.as_deref(), query.sort);
+const THEME_SCRIPT: &str = r#"function applyTheme(){
+    var v=localStorage.getItem('darkMode');
+    if(v==='true'||(v===null&&window.matchMedia('(prefers-color-scheme: dark)').matches)){
+        document.documentElement.classList.add('dark-mode');
+    } else {
+        document.documentElement.classList.remove('dark-mode');
+    }
+}
+
+function toggleTheme(){
+    var dark=document.documentElement.classList.toggle('dark-mode');
+    localStorage.setItem('darkMode',dark?'true':'false');
+    var b=document.getElementById('theme-btn');
+    if(b){ b.textContent=dark?'☀ Light':'☾ Dark'; }
+}
+
+applyTheme();
+window.addEventListener('load',function(){
+    var b=document.getElementById('theme-btn');
+    if(b){ b.textContent=document.documentElement.classList.contains('dark-mode')?'☀ Light':'☾ Dark'; }
+});"#;
+
+fn settings_url(query: &PageQuery) -> String {
     format!(
-        r#"<details class="settings"><summary class="ctrl-btn">Settings</summary>
-        <form class="settings-form" method="post" action="/settings{destination}">
-            <label><input type="checkbox" name="show_unsupported" value="true"{show}> Show unsupported articles</label>
-            <label><input type="checkbox" name="open_unsupported" value="true"{open}> Open unsupported articles in browser</label>
-            <p>Unsupported articles are available on the publisher’s site.</p>
-            <button type="submit" class="ctrl-btn">Save settings</button>
-        </form></details>"#,
-        destination = esc(&destination[1..]),
+        "/settings{}",
+        &feed_url(query.category.as_deref(), query.sort)[1..]
+    )
+}
+
+fn render_settings(query: &PageQuery, settings: &ReaderSettings) -> Html<String> {
+    const SETTINGS_CSS: &str = r#"
+        .settings-page { max-width: 880px; padding-bottom: 48px; }
+        .settings-page h1 { font-size: 32px; letter-spacing: -.6px; margin: 6px 0 24px; }
+        .settings-group { min-width: 0; border: 0; margin-bottom: 24px; }
+        .settings-group legend { font-size: 19px; font-weight: 650; margin-bottom: 10px; }
+        .settings-group p { margin: 0 0 12px; }
+        .settings-list { background: #fff; border: 1px solid #e5e5ea; border-radius: 12px; overflow: hidden; }
+        .setting-row { display: flex; align-items: center; gap: 16px; justify-content: space-between; min-height: 48px; padding: 10px 16px; cursor: pointer; }
+        .setting-row + .setting-row { border-top: 1px solid #e5e5ea; }
+        .source-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; background: #e5e5ea; }
+        .source-list .setting-row { background: #fff; border: 0; }
+        .setting-switch { appearance: none; flex: 0 0 auto; width: 40px; height: 24px; position: relative; border: 1px solid #909097; border-radius: 999px; background: #76767d; cursor: pointer; }
+        .setting-switch::before { content: ""; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; background: #fff; border-radius: 50%; }
+        .setting-switch:checked { background: #0071e3; border-color: #0071e3; }
+        .setting-switch:checked::before { transform: translateX(16px); }
+        .setting-switch:focus-visible { outline: 2px solid #0071e3; outline-offset: 3px; }
+        .settings-save { position: sticky; bottom: 0; padding: 12px 0; background: #f5f5f7; border-top: 1px solid #e5e5ea; }
+        .settings-save button { background: #0066ce; border-color: #0066ce; color: #fff; }
+        html.dark-mode .settings-list, html.dark-mode .setting-row, html.dark-mode .settings-save { border-color: #394154; }
+        html.dark-mode .source-list { background: #394154; }
+        html.dark-mode .settings-list:not(.source-list), html.dark-mode .source-list .setting-row { background: #1b1f27; }
+        html.dark-mode .settings-save { background: #111318; }
+        html.dark-mode .settings-save button { background: #0066ce; border-color: #0066ce; color: #fff; }
+        @media (max-width: 520px) { .source-list { grid-template-columns: 1fr; } }
+        @media (forced-colors: active) { .setting-switch { appearance: auto; width: auto; height: auto; } .setting-switch::before { display: none; } }
+    "#;
+    let mut sources: Vec<_> = FEEDS.iter().collect();
+    sources.sort_by_cached_key(|source| source.name.to_ascii_lowercase());
+    let mut source_list = String::new();
+    for source in sources {
+        source_list.push_str(&format!(
+            r#"<label class="setting-row">{name}<input class="setting-switch" type="checkbox" role="switch" name="source:{name}" value="true"{checked}></label>"#,
+            name = esc(source.name),
+            checked = if settings.source_enabled(source.name) { " checked" } else { "" },
+        ));
+    }
+
+    Html(format!(
+        r#"<!DOCTYPE html>
+        <html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">
+        <title>Settings · News</title><style>{css}{SETTINGS_CSS}</style><script>{THEME_SCRIPT}</script></head>
+        <body><nav class="topbar"><div class="ti">
+            <a href="{back}" class="logo">News<i>.</i></a>
+            <button id="theme-btn" class="ctrl-btn" onclick="toggleTheme()">☾ Dark</button>
+        </div></nav>
+        <main class="main settings-page">
+            <a href="{back}" class="back">← Back to feed</a>
+            <h1>Settings</h1>
+            <form method="post" action="{action}">
+                <fieldset class="settings-group">
+                    <legend>Article previews</legend>
+                    <p>Unsupported articles can be read on the publisher’s site.</p>
+                    <div class="settings-list">
+                        <label class="setting-row">Show unsupported articles<input class="setting-switch" type="checkbox" role="switch" name="show_unsupported" value="true"{show}></label>
+                        <label class="setting-row">Open unsupported articles in browser<input class="setting-switch" type="checkbox" role="switch" name="open_unsupported" value="true"{open}></label>
+                    </div>
+                </fieldset>
+                <fieldset class="settings-group">
+                    <legend>Sources</legend>
+                    <p>Choose which publishers appear in your feed.</p>
+                    <input type="hidden" name="sources_present" value="true">
+                    <div class="settings-list source-list">{source_list}</div>
+                </fieldset>
+                <div class="settings-save"><button class="ctrl-btn" type="submit">Save settings</button></div>
+            </form>
+        </main></body></html>"#,
+        css = make_css(),
+        back = esc(&feed_url(query.category.as_deref(), query.sort)),
+        action = esc(&settings_url(query)),
         show = if settings.show_unsupported {
             " checked"
         } else {
@@ -1080,7 +1187,7 @@ fn settings_menu(query: &PageQuery, settings: &ReaderSettings) -> String {
         } else {
             ""
         },
-    )
+    ))
 }
 
 fn render_index(
@@ -1198,7 +1305,15 @@ fn render_index(
     }
 
     let body_content = if cards.is_empty() {
-        if current.is_some() {
+        if FEEDS
+            .iter()
+            .all(|source| !settings.source_enabled(source.name))
+        {
+            format!(
+                r#"<div class="empty"><h3>All sources are off</h3><p><a href="{}">Choose sources in Settings</a></p></div>"#,
+                esc(&settings_url(query))
+            )
+        } else if current.is_some() {
             "<div class=\"empty\"><h3>No stories in this category</h3></div>".into()
         } else {
             "<div class=\"empty\"><h3>No stories available</h3></div>".into()
@@ -1208,8 +1323,8 @@ fn render_index(
     };
     let css = make_css()
         + ".feed-controls{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px}.feed-status{font-size:.875rem}.sort-links{display:flex}"
-        + ".settings{position:relative}.settings summary{list-style:none;line-height:normal}.settings-form{position:absolute;right:0;top:calc(100% + 8px);width:min(340px,calc(100vw - 32px));max-height:calc(100vh - 64px);overflow:auto;display:grid;gap:14px;padding:16px;border:1px solid #e5e5ea;border-radius:12px;background:#fff;box-shadow:0 8px 24px rgba(0,0,0,.15)}.settings-form label{display:flex;align-items:baseline;gap:8px;cursor:pointer}.settings-form p{font-size:.875rem;color:#6e6e73}.settings-form button{justify-self:start}html.dark-mode .settings-form{background:#1b1f27;border-color:#394154}html.dark-mode .settings-form p{color:#aab2c0}.feed-actions{display:flex;gap:8px;align-items:center}@media(max-width:520px){.ti{padding:0 12px}.feed-actions{gap:6px}.feed-actions .ctrl-btn{padding:7px 8px}.settings-form{position:fixed;right:12px;top:60px}}";
-    let settings_menu = settings_menu(query, settings);
+        + ".feed-actions{display:flex;gap:8px;align-items:center}.settings-link{text-decoration:none}@media(max-width:520px){.ti{padding:0 12px}.feed-actions{gap:6px}.feed-actions .ctrl-btn{padding:7px 8px}}";
+    let settings_url = esc(&settings_url(query));
     let page_js = r#"document.addEventListener('DOMContentLoaded', function() {
     if (document.querySelector('[data-refreshing]')) {
         async function checkRefresh() {
@@ -1257,29 +1372,9 @@ fn render_index(
     lazyImages.forEach(img => observer.observe(img.closest('.card')));
 });
 
-function applyTheme(){
-    var v=localStorage.getItem('darkMode');
-    if(v==='true'||(v===null&&window.matchMedia('(prefers-color-scheme: dark)').matches)){
-        document.documentElement.classList.add('dark-mode');
-    } else {
-        document.documentElement.classList.remove('dark-mode');
-    }
-}
-
-function toggleTheme(){
-    var dark=document.documentElement.classList.toggle('dark-mode');
-    localStorage.setItem('darkMode',dark?'true':'false');
-    var b=document.getElementById('theme-btn');
-    if(b){ b.textContent=dark?'☀ Light':'☾ Dark'; }
-}
-
-applyTheme();
-window.addEventListener('load',function(){
-    var b=document.getElementById('theme-btn');
-    if(b){ b.textContent=document.documentElement.classList.contains('dark-mode')?'☀ Light':'☾ Dark'; }
-});"#;
+"#;
     Html(format!(
-        r#"<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><title>News</title><style>{css}</style><script>{page_js}</script></head><body><nav class="topbar"><div class="ti"><a href="/" class="logo">News<i>.</i></a><div class="feed-actions"><button id="theme-btn" class="ctrl-btn" onclick="toggleTheme()">☾ Dark</button>{settings_menu}<form method="post" action="{refresh_action}"><button type="submit" class="ctrl-btn"{refresh_disabled}>⟳ Refresh</button></form></div></div></nav><nav class="tabs" aria-label="Categories"><div class="tbi">{tabs}</div></nav><main class="main"><div class="feed-controls">{sort_links}<p class="feed-status" role="status"{refresh_marker}>{refresh_status}</p></div>{body_content}</main><footer>News Aggregator — Stories from around the web.</footer></body></html>"#,
+        r#"<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><title>News</title><style>{css}</style><script>{THEME_SCRIPT}</script><script>{page_js}</script></head><body><nav class="topbar"><div class="ti"><a href="/" class="logo">News<i>.</i></a><div class="feed-actions"><button id="theme-btn" class="ctrl-btn" onclick="toggleTheme()">☾ Dark</button><a class="ctrl-btn settings-link" href="{settings_url}">Settings</a><form method="post" action="{refresh_action}"><button type="submit" class="ctrl-btn"{refresh_disabled}>⟳ Refresh</button></form></div></div></nav><nav class="tabs" aria-label="Categories"><div class="tbi">{tabs}</div></nav><main class="main"><div class="feed-controls">{sort_links}<p class="feed-status" role="status"{refresh_marker}>{refresh_status}</p></div>{body_content}</main><footer>News Aggregator — Stories from around the web.</footer></body></html>"#,
         refresh_action = esc(&refresh_action),
         refresh_disabled = if refreshing { " disabled" } else { "" },
         refresh_marker = if refreshing { " data-refreshing" } else { "" },
@@ -1334,11 +1429,7 @@ fn render_article(s: &Story) -> String {
         String::new()
     };
 
-    let page_js = r#"function applyTheme(){var v=localStorage.getItem('darkMode');if(v==='true'||(v===null&&window.matchMedia('(prefers-color-scheme: dark)').matches)){document.documentElement.classList.add('dark-mode')}else{document.documentElement.classList.remove('dark-mode')}}
-function toggleTheme(){var dark=document.documentElement.classList.toggle('dark-mode');localStorage.setItem('darkMode',dark?'true':'false');var b=document.getElementById('theme-btn');if(b){b.textContent=dark?'☀ Light':'☾ Dark';}}
-applyTheme();window.addEventListener('load',function(){var b=document.getElementById('theme-btn');if(b){b.textContent=document.documentElement.classList.contains('dark-mode')?'☀ Light':'☾ Dark';}});
-
-document.addEventListener('DOMContentLoaded', () => {
+    let page_js = r#"document.addEventListener('DOMContentLoaded', () => {
     const body = document.querySelector('[data-article-url]');
     if (!body) return;
     const notice = document.createElement('p');
@@ -1373,7 +1464,7 @@ document.addEventListener('DOMContentLoaded', () => {
 });"#;
 
     format!(
-        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0\"><title>{t}</title><style>{css}</style><script>{page_js}</script></head><body><nav class=\"topbar\"><div class=\"ti\"><div style=\"display:flex;gap:10px;align-items:center;\"><a href=\"/\" class=\"back\">&#8592;</a><a href=\"/\" class=\"logo\">News.</a></div><button id=\"theme-btn\" class=\"ctrl-btn\" onclick=\"toggleTheme()\">☾ Dark</button></div></nav><div class=\"art\"><span class=\"tag-lg\" style=\"background:{col}30;color:{c};\">{cat}</span><h1 class=\"atitle\">{ttl}</h1><div class=\"ameta\"><strong>{src}</strong> &#x2022; {date}</div>{img}<a href=\"{link}\" class=\"link\" target=\"_blank\" rel=\"noopener\">Read on {src} &#8599;</a><div id=\"article-body\" class=\"abody\"{auto_fetch}>{body_html}</div></div></body></html>",
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0\"><title>{t}</title><style>{css}</style><script>{THEME_SCRIPT}</script><script>{page_js}</script></head><body><nav class=\"topbar\"><div class=\"ti\"><div style=\"display:flex;gap:10px;align-items:center;\"><a href=\"/\" class=\"back\">&#8592;</a><a href=\"/\" class=\"logo\">News.</a></div><button id=\"theme-btn\" class=\"ctrl-btn\" onclick=\"toggleTheme()\">☾ Dark</button></div></nav><div class=\"art\"><span class=\"tag-lg\" style=\"background:{col}30;color:{c};\">{cat}</span><h1 class=\"atitle\">{ttl}</h1><div class=\"ameta\"><strong>{src}</strong> &#x2022; {date}</div>{img}<a href=\"{link}\" class=\"link\" target=\"_blank\" rel=\"noopener\">Read on {src} &#8599;</a><div id=\"article-body\" class=\"abody\"{auto_fetch}>{body_html}</div></div></body></html>",
         t = esc(&s.title),
         css = make_css(),
         col = color,
@@ -1405,6 +1496,7 @@ async fn index_handler(
         let mut stories = Vec::new();
         for story in feed
             .stories()
+            .filter(|story| settings.source_enabled(&story.source_name))
             .filter(|story| settings.show_unsupported || supports_inline_reading(story))
             .filter(|story| seen.insert(&story.link))
         {
@@ -1443,12 +1535,34 @@ async fn index_handler(
     )
 }
 
-async fn settings_handler(
-    Query(query): Query<PageQuery>,
-    Form(settings): Form<ReaderSettings>,
-) -> impl IntoResponse {
+async fn settings_page(Query(query): Query<PageQuery>, headers: HeaderMap) -> impl IntoResponse {
     (
-        [(header::SET_COOKIE, settings.cookie())],
+        [
+            (header::CACHE_CONTROL, "private, no-cache"),
+            (header::VARY, "Cookie"),
+        ],
+        render_settings(&query, &ReaderSettings::from_headers(&headers)),
+    )
+}
+
+async fn save_settings(
+    Query(query): Query<PageQuery>,
+    headers: HeaderMap,
+    Form(values): Form<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let checked = |key: &str| values.get(key).is_some_and(|value| value == "true");
+    let mut settings = ReaderSettings::from_headers(&headers);
+    settings.show_unsupported = checked("show_unsupported");
+    settings.open_unsupported = checked("open_unsupported");
+    if checked("sources_present") {
+        settings.hidden_sources = FEEDS
+            .iter()
+            .filter(|source| !checked(&format!("source:{}", source.name)))
+            .map(|source| source.name.to_owned())
+            .collect();
+    }
+    (
+        settings.response_headers(),
         Redirect::to(&feed_url(query.category.as_deref(), query.sort)),
     )
 }
@@ -1563,7 +1677,7 @@ async fn fetch_article_handler(
 fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index_handler))
-        .route("/settings", post(settings_handler))
+        .route("/settings", get(settings_page).post(save_settings))
         .route("/refresh", post(refresh_handler))
         .route("/refresh/status", get(refresh_status))
         .route("/article/{id}", get(article_handler))
@@ -1801,8 +1915,7 @@ mod tests {
             .unwrap();
         let html = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let html = std::str::from_utf8(&html).unwrap();
-        assert!(html.contains("Show unsupported articles"));
-        assert!(html.contains("Open unsupported articles in browser"));
+        assert!(html.contains(r#"href="/settings">Settings</a>"#));
         assert!(html.contains(&nyt_path));
         assert!(html.contains(&bbc_path));
 
@@ -1867,6 +1980,124 @@ mod tests {
             );
             assert!(html.contains(&bbc_path));
             assert!(!html.contains(&nyt_path));
+        }
+    }
+
+    #[tokio::test]
+    async fn source_settings_page_saves_browser_preferences() {
+        let mut feed = FeedSnapshot::default();
+        let bbc = story("BBC headline", "https://www.bbc.com/news/example", "");
+        let mut nasa = story("NASA headline", "https://www.nasa.gov/example", "");
+        nasa.source_name = "NASA".to_owned();
+        nasa.category = "Science".to_owned();
+        feed.apply_refresh(vec![
+            ("BBC News", Some(vec![bbc])),
+            ("NASA", Some(vec![nasa])),
+        ]);
+        let app = router(AppState {
+            feed: Arc::new(Mutex::new(feed)),
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            feed_client: Client::new(),
+            article_client: article_client(),
+        });
+        let settings_url = "/settings?category=Science&sort=latest";
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(settings_url)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let html = std::str::from_utf8(&body).unwrap();
+        assert!(html.contains("<h1>Settings</h1>"));
+        assert!(html.contains("Show unsupported articles"));
+        assert!(html.contains("Open unsupported articles in browser"));
+        assert_eq!(html.matches(r#"name="source:"#).count(), FEEDS.len());
+        assert!(html.contains(r#"name="source:BBC News" value="true" checked"#));
+        assert!(html.contains(r#"href="/?category=Science&amp;sort=latest""#));
+
+        let mut cookie = String::new();
+        for enabled in [false, true] {
+            let mut form = Url::parse("http://localhost/").unwrap();
+            {
+                let mut fields = form.query_pairs_mut();
+                fields.append_pair("sources_present", "true");
+                fields.append_pair("show_unsupported", "true");
+                for source in FEEDS
+                    .iter()
+                    .filter(|source| enabled || source.name != "BBC News")
+                {
+                    fields.append_pair(&format!("source:{}", source.name), "true");
+                }
+            }
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(settings_url)
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::from(form.query().unwrap().to_owned()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            assert_eq!(
+                response.headers()[header::LOCATION],
+                "/?category=Science&sort=latest"
+            );
+            cookie = response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .map(|value| value.to_str().unwrap().split(';').next().unwrap())
+                .collect::<Vec<_>>()
+                .join("; ");
+
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/?sort=latest")
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let html = std::str::from_utf8(&body).unwrap();
+            assert_eq!(html.contains("BBC headline"), enabled);
+            assert_eq!(
+                html.contains(r#"href="/?category=World&amp;sort=latest""#),
+                enabled
+            );
+            assert!(html.contains("NASA headline"));
+
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(settings_url)
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let html = std::str::from_utf8(&body).unwrap();
+            assert_eq!(
+                html.contains(r#"name="source:BBC News" value="true" checked"#),
+                enabled
+            );
         }
     }
 
