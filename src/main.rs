@@ -2,17 +2,22 @@ use axum::{
     Router,
     extract::{Path, Query, State},
     http::StatusCode,
-    response::{Html, IntoResponse},
-    routing::get,
+    response::{Html, IntoResponse, Redirect},
+    routing::{get, post},
 };
+use chrono::{DateTime, Utc};
+use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
-use tokio::time::{Duration, sleep};
+use tokio::{
+    sync::OwnedMutexGuard,
+    task::JoinSet,
+    time::{Duration, sleep},
+};
 use tower_http::trace::TraceLayer;
-use chrono::{DateTime, Utc};
 use tracing::{info, warn};
 
 #[derive(Clone, Serialize)]
@@ -24,33 +29,108 @@ struct Story {
     image_url: Option<String>,
     source_name: String,
     category: String,
-    pub_date: Option<String>,
+    pub_date: Option<DateTime<Utc>>,
     fetched_body: Option<String>,
-}
-
-impl Clone for AppState {
-    fn clone(&self) -> Self {
-        Self {
-            stories: self.stories.clone(),
-        }
-    }
 }
 
 impl Story {
     fn slug(&self) -> String {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.link.hash(&mut h);
-        format!("{:x}", h.finish())[..12].to_string()
+        let mut slug = format!("{:x}", h.finish());
+        slug.truncate(12);
+        slug
     }
 }
 
+#[derive(Clone)]
 struct AppState {
-    stories: Arc<Mutex<Vec<Story>>>,
+    feed: Arc<Mutex<FeedSnapshot>>,
+    refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    feed_client: Client,
+    article_client: Client,
 }
 
-#[derive(Deserialize)]
+#[derive(Default)]
+struct FeedSnapshot {
+    sources: HashMap<&'static str, Vec<Story>>,
+    last_updated: Option<DateTime<Utc>>,
+    failed_sources: usize,
+}
+
+impl FeedSnapshot {
+    fn stories(&self) -> impl Iterator<Item = &Story> {
+        FEEDS
+            .iter()
+            .filter_map(|def| self.sources.get(def.name))
+            .flatten()
+    }
+
+    fn stories_mut(&mut self) -> impl Iterator<Item = &mut Story> {
+        self.sources.values_mut().flatten()
+    }
+
+    fn apply_refresh(&mut self, results: Vec<(&'static str, Option<Vec<Story>>)>) {
+        self.failed_sources = 0;
+        let mut updated = false;
+
+        for (source, result) in results {
+            let Some(mut stories) = result else {
+                self.failed_sources += 1;
+                continue;
+            };
+
+            if let Some(previous) = self.sources.get(source) {
+                for story in &mut stories {
+                    if let Some(old) = previous.iter().find(|old| old.link == story.link) {
+                        story.fetched_body.clone_from(&old.fetched_body);
+                        if story.image_url.is_none() {
+                            story.image_url.clone_from(&old.image_url);
+                        }
+                    }
+                }
+            }
+            self.sources.insert(source, stories);
+            updated = true;
+        }
+
+        if updated {
+            self.last_updated = Some(Utc::now());
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum StorySort {
+    Latest,
+    #[default]
+    #[serde(other)]
+    Ranked,
+}
+
+#[derive(Default, Deserialize)]
 struct PageQuery {
     category: Option<String>,
+    #[serde(default)]
+    sort: StorySort,
+}
+
+fn feed_url(category: Option<&str>, sort: StorySort) -> String {
+    let mut url = Url::parse("http://localhost/").unwrap();
+    {
+        let mut query = url.query_pairs_mut();
+        if let Some(category) = category.filter(|c| !c.is_empty() && *c != "all") {
+            query.append_pair("category", category);
+        }
+        if matches!(sort, StorySort::Latest) {
+            query.append_pair("sort", "latest");
+        }
+    }
+    match url.query().filter(|query| !query.is_empty()) {
+        Some(query) => format!("/?{query}"),
+        None => "/".to_string(),
+    }
 }
 
 fn esc(s: &str) -> String {
@@ -61,15 +141,7 @@ fn esc(s: &str) -> String {
 }
 
 fn p_tag(text: &str) -> String {
-    let mut s = String::with_capacity(text.len() + 25);
-    s.push('<');
-    s.push_str("p class=\"abody-p\">");
-    s.push_str(text);
-    s.push('<');
-    s.push('/');
-    s.push('p');
-    s.push('>');
-    s
+    format!("<p class=\"abody-p\">{}</p>", esc(text))
 }
 
 fn has_words(text: &str, words: &[&str]) -> bool {
@@ -117,25 +189,71 @@ fn strip_html(s: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Extract image URL from article HTML page.
-/// Uses scraper for proper HTML parsing instead of regex.
-pub async fn extract_article_image(url: &str) -> Option<String> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
-        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36")
-        .build()
-        .ok()?;
+fn web_url(value: &str) -> Option<Url> {
+    let url = Url::parse(value).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then_some(url)
+}
 
-    match client.get(url).send().await {
-        Ok(resp) => {
-            if !resp.status().is_success() {
-                return None;
+fn is_publisher_url(url: &Url) -> bool {
+    const PUBLISHERS: &[&str] = &[
+        "bbc.co.uk",
+        "bbc.com",
+        "bbci.co.uk",
+        "arstechnica.com",
+        "techcrunch.com",
+        "cbsnews.com",
+        "nytimes.com",
+        "wired.com",
+        "theguardian.com",
+        "npr.org",
+        "aljazeera.com",
+    ];
+    matches!(url.scheme(), "http" | "https")
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.host_str().is_some_and(|host| {
+            PUBLISHERS.iter().any(|domain| {
+                host == *domain
+                    || host
+                        .strip_suffix(domain)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+            })
+        })
+}
+
+fn article_client() -> Client {
+    Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent("NewsReader/0.1")
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 || !is_publisher_url(attempt.url()) {
+                attempt.error("invalid article redirect")
+            } else {
+                attempt.follow()
             }
-            let html = resp.text().await.ok()?;
-            extract_image_from_html(&html)
-        }
-        Err(_) => None,
-    }
+        }))
+        .build()
+        .expect("article client configuration")
+}
+
+async fn fetch_article_html(client: &Client, link: &str) -> Option<String> {
+    let url = web_url(link).filter(is_publisher_url)?;
+    client
+        .get(url)
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .text()
+        .await
+        .ok()
 }
 
 fn extract_image_from_html(html: &str) -> Option<String> {
@@ -297,6 +415,9 @@ fn extract_any_img_url(doc: &scraper::Html) -> Option<String> {
 
 fn is_valid_image_url(url: &str) -> bool {
     let lower = url.to_lowercase();
+    if web_url(url).is_none() {
+        return false;
+    }
     // Exclude icons, favicons, tiny images
     if lower.contains("/icon") || lower.contains("/favicon") || lower.contains("-32x") {
         return false;
@@ -311,84 +432,35 @@ fn is_valid_image_url(url: &str) -> bool {
         || lower.contains("/photo/")
 }
 
-async fn fetch_article_body(url: &str) -> String {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-        .build()
-        .unwrap_or_default();
-
-    match client.get(url).send().await {
-        Ok(resp) => {
-            let status = resp.status();
-            if !status.is_success() {
-                return p_tag(&format!("Failed to fetch article (HTTP {}).", status));
-            }
-            match resp.text().await {
-                Ok(html) => {
-                    let doc = scraper::Html::parse_fragment(&html);
-
-                    // Ars Technica specific selectors
-                    if url.contains("arstechnica.com") {
-                        let arstechnica_selectors =
-                            ["article", ".story__body", ".article-body", "#main-content"];
-                        for sel in &arstechnica_selectors {
-                            if let Some(el) = scraper::Selector::parse(sel)
-                                .ok()
-                                .and_then(|s| doc.select(&s).next())
-                            {
-                                return extract_paragraphs(scraper::Html::parse_fragment(
-                                    &el.html(),
-                                ));
-                            }
-                        }
-                    }
-
-                    // Generic selectors
-                    let selector = scraper::Selector::parse(
-                        "article, main, .article-body, .post-content, #content, .entry-content",
-                    )
-                    .unwrap();
-
-                    if let Some(el) = doc.select(&selector).next() {
-                        extract_paragraphs(scraper::Html::parse_fragment(&el.html()))
-                    } else {
-                        // Last resort: try to get all substantial paragraphs from the whole page
-                        extract_all_substantial_paragraphs(&doc)
-                    }
-                }
-                Err(_e) => p_tag("Failed to read article content."),
+fn extract_article_body(html: &str) -> Option<String> {
+    let doc = scraper::Html::parse_document(html);
+    for container in [
+        ".story__body, .article-body, .post-content, .entry-content",
+        "article",
+        "main, #main-content, #content",
+    ] {
+        let selector = scraper::Selector::parse(container).unwrap();
+        for element in doc.select(&selector) {
+            let paragraphs = extract_paragraphs(element, 0);
+            if !paragraphs.is_empty() {
+                return Some(paragraphs);
             }
         }
-        Err(_e) => p_tag("Failed to fetch article body."),
     }
+
+    let paragraphs = extract_paragraphs(doc.root_element(), 50);
+    (!paragraphs.is_empty()).then_some(paragraphs)
 }
 
-fn extract_all_substantial_paragraphs(doc: &scraper::Html) -> String {
-    doc.select(&scraper::Selector::parse("p").unwrap())
-        .filter_map(|el| {
-            let text = el.text().collect::<String>();
-            if !text.trim().is_empty() && text.trim().len() > 50 {
-                Some(p_tag(&text))
-            } else {
-                None
-            }
+fn extract_paragraphs(element: scraper::ElementRef<'_>, minimum_length: usize) -> String {
+    let selector = scraper::Selector::parse("p").unwrap();
+    element
+        .select(&selector)
+        .filter_map(|paragraph| {
+            let text = paragraph.text().collect::<String>();
+            (text.trim().chars().count() > minimum_length).then(|| p_tag(text.trim()))
         })
-        .collect::<Vec<String>>()
-        .join("\n")
-}
-
-fn extract_paragraphs(doc: scraper::Html) -> String {
-    doc.select(&scraper::Selector::parse("p").unwrap())
-        .filter_map(|el| {
-            let text = el.text().collect::<String>();
-            if !text.trim().is_empty() && text.trim().len() > 50 {
-                Some(p_tag(&text))
-            } else {
-                None
-            }
-        })
-        .collect::<Vec<String>>()
+        .collect::<Vec<_>>()
         .join("\n")
 }
 
@@ -635,131 +707,160 @@ struct FeedDef {
     url: &'static str,
     name: &'static str,
 }
-fn feed_defs() -> Vec<FeedDef> {
-    vec![
-        FeedDef { url: "https://www.bbc.co.uk/news/rss.xml", name: "BBC News" },
-        FeedDef { url: "https://feeds.arstechnica.com/arstechnica/index", name: "Ars Technica" },
-        FeedDef { url: "https://feeds.bbci.co.uk/news/world/rss.xml", name: "BBC World" },
-        FeedDef { url: "https://feeds.feedburner.com/TechCrunch/", name: "TechCrunch" },
-        // Additional publications
-        // Replaced failing sources with alternative stable feeds
-        FeedDef { url: "https://www.cbsnews.com/latest/rss/main", name: "CBS News" },
-        FeedDef { url: "https://rss.nytimes.com/services/xml/rss/nyt/HomePage.xml", name: "NYTimes" },
-        FeedDef { url: "https://www.wired.com/feed/rss", name: "Wired" },
-        FeedDef { url: "https://www.theguardian.com/world/rss", name: "The Guardian" },
-        FeedDef { url: "https://feeds.npr.org/1001/rss.xml", name: "NPR" },
-        FeedDef { url: "https://www.aljazeera.com/xml/rss/all.xml", name: "Al Jazeera" },
-    ]
-}
+const FEEDS: &[FeedDef] = &[
+    FeedDef {
+        url: "https://www.bbc.co.uk/news/rss.xml",
+        name: "BBC News",
+    },
+    FeedDef {
+        url: "https://feeds.arstechnica.com/arstechnica/index",
+        name: "Ars Technica",
+    },
+    FeedDef {
+        url: "https://feeds.bbci.co.uk/news/world/rss.xml",
+        name: "BBC World",
+    },
+    FeedDef {
+        url: "https://feeds.feedburner.com/TechCrunch/",
+        name: "TechCrunch",
+    },
+    // Additional publications
+    // Replaced failing sources with alternative stable feeds
+    FeedDef {
+        url: "https://www.cbsnews.com/latest/rss/main",
+        name: "CBS News",
+    },
+    FeedDef {
+        url: "https://rss.nytimes.com/services/xml/rss/nyt/HomePage.xml",
+        name: "NYTimes",
+    },
+    FeedDef {
+        url: "https://www.wired.com/feed/rss",
+        name: "Wired",
+    },
+    FeedDef {
+        url: "https://www.theguardian.com/world/rss",
+        name: "The Guardian",
+    },
+    FeedDef {
+        url: "https://feeds.npr.org/1001/rss.xml",
+        name: "NPR",
+    },
+    FeedDef {
+        url: "https://www.aljazeera.com/xml/rss/all.xml",
+        name: "Al Jazeera",
+    },
+];
 
-async fn fetch_feed(client: &reqwest::Client, def: &FeedDef) -> Vec<Story> {
-    match client.get(def.url).send().await {
-        Ok(resp) => match resp.text().await {
-            Ok(body) => match rss::Channel::read_from(Cursor::new(&body)) {
-                Ok(ch) => ch
-                    .items()
-                    .iter()
-                    .take(20)
-                    .filter_map(|item| {
-                        let title = item.title().map(|s| s.trim()).unwrap_or("");
-                        if title.is_empty() {
-                            return None;
-                        }
-                        let desc = item.description().map(strip_html);
-                        let content = item.content().map(strip_html);
-                        let img = match item.enclosure() {
-                            Some(e)
-                                if e.mime_type.starts_with("image/")
-                                    && e.length.parse::<u64>().unwrap_or(0) > 1000 =>
-                            {
-                                Some(e.url.clone())
-                            }
-                            _ => None,
-                        };
-                        let link = item
-                            .link()
-                            .map(|s| s.to_string())
-                            .unwrap_or_else(|| "#".to_string());
-                        Some(Story {
-                            title: esc(title),
-                            link,
-                            description: desc,
-                            content,
-                            image_url: img,
-                            source_name: def.name.to_string(),
-                            category: String::new(),
-                            pub_date: item.pub_date().map(|d| d.trim().to_string()),
-                            fetched_body: None,
-                        })
-                    })
-                    .collect(),
-                Err(e) => {
-                    warn!("RSS parse ({}): {e}", def.name);
-                    vec![]
+async fn fetch_feed(client: &Client, def: &FeedDef) -> Option<Vec<Story>> {
+    let result = async {
+        let body = client
+            .get(def.url)
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?;
+        let channel = rss::Channel::read_from(Cursor::new(body))?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(channel)
+    }
+    .await;
+
+    let channel = match result {
+        Ok(channel) => channel,
+        Err(error) => {
+            warn!(source = def.name, %error, "Feed refresh failed");
+            return None;
+        }
+    };
+
+    Some(
+        channel
+            .items()
+            .iter()
+            .take(20)
+            .filter_map(|item| {
+                let title = item.title()?.trim();
+                if title.is_empty() {
+                    return None;
                 }
-            },
-            Err(e) => {
-                warn!("Read ({}): {e}", def.name);
-                vec![]
-            }
-        },
-        Err(e) => {
-            warn!("Fetch ({}): {e}", def.name);
-            vec![]
-        }
-    }
+                let link = web_url(item.link()?)?;
+                let image_url = item
+                    .enclosure()
+                    .filter(|image| image.mime_type.starts_with("image/"))
+                    .and_then(|image| web_url(&image.url))
+                    .map(|url| url.to_string());
+                let mut story = Story {
+                    title: title.to_owned(),
+                    link: link.to_string(),
+                    description: item.description().map(strip_html),
+                    content: item.content().map(strip_html),
+                    image_url,
+                    source_name: def.name.to_string(),
+                    category: String::new(),
+                    pub_date: item.pub_date().and_then(parse_publication_date),
+                    fetched_body: None,
+                };
+                story.category = categorize(&story);
+                Some(story)
+            })
+            .collect(),
+    )
 }
 
-async fn refresh(state: &AppState) {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .unwrap();
-    let defs = feed_defs();
-    let mut all = Vec::new();
-    for def in defs {
-        let c = client.clone();
-        if let Ok(Ok(stories)) = tokio::time::timeout(
-            Duration::from_secs(15),
-            tokio::spawn(async move { fetch_feed(&c, &def).await }),
-        )
-        .await
-        {
-            all.extend(stories);
-        }
-    }
-    for s in &mut all {
-        s.category = categorize(s);
-    }
-    let mut seen = HashSet::new();
-    all.retain(|s| seen.insert(s.link.clone()));
-    {
-        let mut lock = state.stories.lock().unwrap();
-        *lock = all;
-    }
-    info!("Loaded {} stories", state.stories.lock().unwrap().len());
+fn parse_publication_date(value: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc2822(value.trim())
+        .or_else(|_| DateTime::parse_from_rfc3339(value.trim()))
+        .ok()
+        .map(|date| date.with_timezone(&Utc))
 }
 
-fn relevance_score(s: &Story) -> i64 {
+async fn refresh(state: &AppState, _guard: OwnedMutexGuard<()>) {
+    const MAX_CONCURRENT_FEEDS: usize = 4;
+    let mut tasks = JoinSet::new();
+    let mut pending = FEEDS.iter();
+    let mut results = Vec::with_capacity(FEEDS.len());
+    for def in pending.by_ref().take(MAX_CONCURRENT_FEEDS) {
+        let client = state.feed_client.clone();
+        tasks.spawn(async move { (def.name, fetch_feed(&client, def).await) });
+    }
+
+    while let Some(result) = tasks.join_next().await {
+        match result {
+            Ok(result) => results.push(result),
+            Err(error) => warn!(%error, "Feed worker failed"),
+        }
+        if let Some(def) = pending.next() {
+            let client = state.feed_client.clone();
+            tasks.spawn(async move { (def.name, fetch_feed(&client, def).await) });
+        }
+    }
+
+    let worker_failures = FEEDS.len() - results.len();
+    let mut snapshot = state.feed.lock().unwrap();
+    snapshot.apply_refresh(results);
+    snapshot.failed_sources += worker_failures;
+    info!(
+        stories = snapshot.stories().count(),
+        failed_sources = snapshot.failed_sources,
+        "Feed refresh finished"
+    );
+}
+
+fn relevance_score(s: &Story, now: DateTime<Utc>) -> i64 {
     let mut score = 0i64;
 
-    // Freshness (strong signal)
-    if let Some(d) = &s.pub_date {
-        if let Ok(dt) = DateTime::parse_from_rfc2822(d) {
-            let age_hours = Utc::now().signed_duration_since(dt.with_timezone(&Utc)).num_hours();
-            if age_hours <= 0 {
-                score += 420;
-            } else if age_hours <= 6 {
-                score += 360;
-            } else if age_hours <= 24 {
-                score += 280;
-            } else if age_hours <= 48 {
-                score += 180;
-            } else if age_hours <= 96 {
-                score += 90;
-            }
-        } else {
-            score += 40;
+    if let Some(date) = s.pub_date {
+        let age_hours = now.signed_duration_since(date).num_hours();
+        if date <= now {
+            score += match age_hours {
+                0 => 420,
+                1..=6 => 360,
+                7..=24 => 280,
+                25..=48 => 180,
+                49..=96 => 90,
+                _ => 0,
+            };
         }
     }
 
@@ -813,52 +914,97 @@ fn relevance_score(s: &Story) -> i64 {
     score
 }
 
-fn render_index(stories: &[Story], cats: &[String], current: &str) -> Html<String> {
-    let mut groups: HashMap<String, Vec<&Story>> = HashMap::new();
-    for s in stories {
-        groups.entry(s.category.clone()).or_default().push(s);
+fn sort_stories(stories: &mut [&Story], sort: StorySort, now: DateTime<Utc>) {
+    match sort {
+        StorySort::Ranked => {
+            stories.sort_by_cached_key(|s| std::cmp::Reverse((relevance_score(s, now), s.pub_date)))
+        }
+        StorySort::Latest => stories.sort_by_key(|s| std::cmp::Reverse(s.pub_date)),
     }
-    let mut sorted: Vec<_> = groups.into_values().collect();
-    sorted.sort_by(|a, b| b.len().cmp(&a.len()));
+}
 
-    let active_all = if current.is_empty() || current == "all" {
-        "tab active"
-    } else {
-        "tab"
-    };
-    let mut tabs = format!(
-        "<a class=\"{active}\" href=\"/\">All</a>",
-        active = active_all
-    );
-    for c in cats {
-        let a = if *c == current || (current == "all" && c == current) {
-            "tab active"
+fn time_tag(date: DateTime<Utc>) -> String {
+    format!(
+        "<time datetime=\"{}\">{}</time>",
+        date.to_rfc3339(),
+        date.format("%b %-d, %Y %H:%M UTC")
+    )
+}
+
+fn render_index(
+    stories: &[Story],
+    cats: &[String],
+    query: &PageQuery,
+    last_updated: Option<DateTime<Utc>>,
+    failed_sources: usize,
+    refreshing: bool,
+) -> Html<String> {
+    let current = query
+        .category
+        .as_deref()
+        .filter(|c| !c.is_empty() && *c != "all");
+    let mut tabs = String::new();
+    for (category, label) in std::iter::once((None, "All"))
+        .chain(cats.iter().map(|name| (Some(name.as_str()), name.as_str())))
+    {
+        let selected = if category == current {
+            " active\" aria-current=\"page"
         } else {
-            "tab"
+            ""
         };
-        let cat_q = c.replace(' ', "%20");
         tabs.push_str(&format!(
-            "<a class=\"{a}\" href=\"/?category={q}\">{n}</a>",
-            a = a,
-            q = cat_q,
-            n = esc(c)
+            "<a class=\"tab{selected}\" href=\"{}\">{}</a>",
+            esc(&feed_url(category, query.sort)),
+            esc(label),
         ));
     }
 
+    let sort_links = format!(
+        "<nav class=\"sort-links\" aria-label=\"Sort stories\"><a class=\"tab{}\" href=\"{}\">Ranked</a><a class=\"tab{}\" href=\"{}\">Latest</a></nav>",
+        if matches!(query.sort, StorySort::Ranked) {
+            " active\" aria-current=\"page"
+        } else {
+            ""
+        },
+        esc(&feed_url(current, StorySort::Ranked)),
+        if matches!(query.sort, StorySort::Latest) {
+            " active\" aria-current=\"page"
+        } else {
+            ""
+        },
+        esc(&feed_url(current, StorySort::Latest)),
+    );
+    let refresh_action = format!("/refresh{}", &feed_url(current, query.sort)[1..]);
+    let refresh_status = match (refreshing, last_updated) {
+        (true, _) => "Refreshing feeds…".to_string(),
+        (false, Some(date)) => format!("Updated {}", time_tag(date)),
+        (false, None) if failed_sources > 0 => "Feeds could not be loaded.".to_string(),
+        (false, None) => "Waiting for the first update.".to_string(),
+    };
+    let refresh_status = if !refreshing && failed_sources > 0 && last_updated.is_some() {
+        format!(
+            "{refresh_status} · {failed_sources} of {} feeds failed to update",
+            FEEDS.len()
+        )
+    } else {
+        refresh_status
+    };
     let mut ranked: Vec<&Story> = stories.iter().collect();
-    ranked.sort_by(|a, b| {
-        relevance_score(b)
-            .cmp(&relevance_score(a))
-            .then_with(|| b.pub_date.cmp(&a.pub_date))
-    });
+    sort_stories(&mut ranked, query.sort, Utc::now());
 
     let mut cards = String::new();
     for s in ranked {
         let (color, bg) = cat_color(&s.category);
         let img_placeholder = if let Some(ref url) = s.image_url {
-            format!("<img class=\"ci\" src=\"{u}\" loading=\"lazy\">", u = esc(url))
+            format!(
+                "<img class=\"ci\" src=\"{u}\" alt=\"\" loading=\"lazy\">",
+                u = esc(url)
+            )
         } else {
-            format!("<img class=\"ci lazy-img\" data-link=\"{link}\">", link = esc(&s.link))
+            format!(
+                "<img class=\"ci lazy-img\" alt=\"\" data-story=\"{}\">",
+                s.slug()
+            )
         };
         let desc = s
             .description
@@ -866,13 +1012,7 @@ fn render_index(stories: &[Story], cats: &[String], current: &str) -> Html<Strin
             .map(|d| d.chars().take(200).collect::<String>())
             .unwrap_or_default();
         let title = s.title.chars().take(140).collect::<String>();
-        let date = s
-            .pub_date
-            .as_deref()
-            .unwrap_or("Recently")
-            .chars()
-            .take(30)
-            .collect::<String>();
+        let date = s.pub_date.map(time_tag).unwrap_or_default();
 
         cards.push_str(&format!(
             "<a class=\"card\" href=\"/article/{slug}\">{img_placeholder}<div class=\"cb\"><span class=\"cs\">{src}</span><h2 class=\"ct\">{ttl}</h2><p class=\"cd\">{desc}</p><div class=\"cf\"><span class=\"tag\" style=\"background:{bg};color:{c};\">{cat}</span><span>{date}</span></div></div></a>",
@@ -884,37 +1024,49 @@ fn render_index(stories: &[Story], cats: &[String], current: &str) -> Html<Strin
             bg = bg,
             c = color,
             cat = esc(&s.category),
-            date = esc(&date)
+            date = date
         ));
     }
 
     let body_content = if cards.is_empty() {
-        "<div class=\"empty\"><h3>No stories loaded yet</h3><p>Check back in a moment.</p></div>"
-            .into()
+        if current.is_some() {
+            "<div class=\"empty\"><h3>No stories in this category</h3></div>".into()
+        } else {
+            "<div class=\"empty\"><h3>No stories available</h3></div>".into()
+        }
     } else {
         format!("<div class=\"grid\">{}</div>", cards)
     };
-    let css = make_css();
+    let css = make_css()
+        + ".feed-controls{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px}.feed-status{font-size:.875rem}.sort-links{display:flex}";
     let page_js = r#"document.addEventListener('DOMContentLoaded', function() {
+    if (document.querySelector('[data-refreshing]')) {
+        async function checkRefresh() {
+            try {
+                const response = await fetch('/refresh/status', {cache: 'no-store'});
+                if (response.ok && !(await response.json()).refreshing) {
+                    window.location.reload();
+                    return;
+                }
+            } catch (error) {
+                console.warn('Unable to check feed refresh:', error);
+            }
+            window.setTimeout(checkRefresh, 2000);
+        }
+        window.setTimeout(checkRefresh, 1000);
+    }
+
     let lazyImages = document.querySelectorAll('.lazy-img');
     if (lazyImages.length === 0) return;
 
-    let imageCache = new Map();
-
     async function loadImage(imgEl) {
-        let link = imgEl.dataset.link;
-        if (imageCache.has(link)) {
-            imgEl.src = imageCache.get(link);
-            return;
-        }
         try {
-            let resp = await fetch('/article/image?link=' + encodeURIComponent(link));
+            let resp = await fetch('/article/image/' + encodeURIComponent(imgEl.dataset.story));
             if (!resp.ok) return;
             let data = await resp.json();
             if (data.url) {
                 imgEl.src = data.url;
                 imgEl.classList.add('loaded');
-                imageCache.set(link, data.url);
             }
         } catch(e) {
             console.warn('Failed to load article image:', e);
@@ -932,12 +1084,6 @@ fn render_index(stories: &[Story], cats: &[String], current: &str) -> Html<Strin
 
     lazyImages.forEach(img => observer.observe(img));
 });
-
-function doRefresh(c){
-    var isAll = (!c || c==='all' || c==='All');
-    var u = isAll ? '/refresh' : ('/refresh?category=' + encodeURIComponent(c));
-    window.location.assign(u);
-}
 
 function applyTheme(){
     var v=localStorage.getItem('darkMode');
@@ -961,13 +1107,32 @@ window.addEventListener('load',function(){
     if(b){ b.textContent=document.documentElement.classList.contains('dark-mode')?'☀ Light':'☾ Dark'; }
 });"#;
     Html(format!(
-        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0\"><title>News</title><script src=\"https://unpkg.com/htmx.org@2.0.4\"></script><style>{}</style><script>{}</script></head><body><nav class=\"topbar\"><div class=\"ti\"><a href=\"/\" class=\"logo\">News<i>.</i></a><div style=\"display:flex;gap:8px;align-items:center;\"><button id=\"theme-btn\" class=\"ctrl-btn\" onclick=\"toggleTheme()\">☾ Dark</button><button onclick=\"doRefresh('{current}')\" class=\"ctrl-btn\">⟳ Refresh</button></div></div></nav><div class=\"tabs\"><div class=\"tbi\">{}</div></div><div class=\"main\">{}</div><footer>News Aggregator — Stories from around the web.</footer></body></html>",
-        css,
-        page_js,
-        tabs,
-        body_content,
-        current = esc(current)
+        r#"<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><title>News</title><style>{css}</style><script>{page_js}</script></head><body><nav class="topbar"><div class="ti"><a href="/" class="logo">News<i>.</i></a><div style="display:flex;gap:8px;align-items:center;"><button id="theme-btn" class="ctrl-btn" onclick="toggleTheme()">☾ Dark</button><form method="post" action="{refresh_action}"><button type="submit" class="ctrl-btn"{refresh_disabled}>⟳ Refresh</button></form></div></div></nav><nav class="tabs" aria-label="Categories"><div class="tbi">{tabs}</div></nav><main class="main"><div class="feed-controls">{sort_links}<p class="feed-status" role="status"{refresh_marker}>{refresh_status}</p></div>{body_content}</main><footer>News Aggregator — Stories from around the web.</footer></body></html>"#,
+        refresh_action = esc(&refresh_action),
+        refresh_disabled = if refreshing { " disabled" } else { "" },
+        refresh_marker = if refreshing { " data-refreshing" } else { "" },
     ))
+}
+
+fn article_summary(s: &Story) -> String {
+    s.content
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+        .or_else(|| {
+            s.description
+                .as_deref()
+                .filter(|text| !text.trim().is_empty())
+        })
+        .map(p_tag)
+        .unwrap_or_default()
+}
+
+fn article_fallback(s: &Story) -> String {
+    format!(
+        "{}{}",
+        article_summary(s),
+        p_tag("Full text is unavailable here.")
+    )
 }
 
 fn render_article(s: &Story) -> String {
@@ -978,22 +1143,23 @@ fn render_article(s: &Story) -> String {
         String::new()
     };
 
-    let summary = s
-        .content
-        .clone()
-        .or(s.description.clone())
-        .unwrap_or("Loading full article...".to_string());
-    let ttl = &s.title[..s.title.len().min(200)];
-    let body_html = s
-        .fetched_body
-        .as_deref()
-        .map(|h| h.to_string())
-        .unwrap_or_else(|| format!("<p class=\"abody-p\">{}</p>", esc(&summary)));
-
-    let auto_fetch = if s.fetched_body.is_none() {
+    let can_fetch = web_url(&s.link).is_some_and(|url| is_publisher_url(&url));
+    let body_html = if let Some(body) = &s.fetched_body {
+        body.clone()
+    } else if can_fetch {
+        let summary = article_summary(s);
+        if summary.is_empty() {
+            p_tag("Loading full article…")
+        } else {
+            summary
+        }
+    } else {
+        article_fallback(s)
+    };
+    let auto_fetch = if can_fetch && s.fetched_body.is_none() {
         format!(
-            " hx-get=\"/article/fetch/{slug}\" hx-trigger=\"load\" hx-swap=\"innerHTML\"",
-            slug = s.slug()
+            " hx-get=\"/article/fetch/{}\" hx-trigger=\"load\" hx-swap=\"innerHTML\"",
+            s.slug()
         )
     } else {
         String::new()
@@ -1004,16 +1170,16 @@ function toggleTheme(){var dark=document.documentElement.classList.toggle('dark-
 applyTheme();window.addEventListener('load',function(){var b=document.getElementById('theme-btn');if(b){b.textContent=document.documentElement.classList.contains('dark-mode')?'☀ Light':'☾ Dark';}});"#;
 
     format!(
-        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0\"><title>{t}</title><style>{css}</style><script src=\"https://unpkg.com/htmx.org@2.0.4\"></script><script>{page_js}</script></head><body><nav class=\"topbar\"><div class=\"ti\"><div style=\"display:flex;gap:10px;align-items:center;\"><a href=\"/\" class=\"back\">&#8592;</a><a href=\"/\" class=\"logo\">News.</a></div><button id=\"theme-btn\" class=\"ctrl-btn\" onclick=\"toggleTheme()\">☾ Dark</button></div></nav><div class=\"art\"><span class=\"tag-lg\" style=\"background:{col}30;color:{c};\">{cat}</span><h1 class=\"atitle\">{ttl}</h1><div class=\"ameta\"><strong>{src}</strong> &#x2022; <time>{date}</time></div>{img}<div id=\"article-body\" class=\"abody\"{auto_fetch}>{body_html}</div><a href=\"{link}\" class=\"link\" target=\"_blank\" rel=\"noopener\">Open original &#8599;</a></div></body></html>",
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0\"><title>{t}</title><style>{css}</style><script src=\"https://unpkg.com/htmx.org@2.0.4\"></script><script>{page_js}</script></head><body><nav class=\"topbar\"><div class=\"ti\"><div style=\"display:flex;gap:10px;align-items:center;\"><a href=\"/\" class=\"back\">&#8592;</a><a href=\"/\" class=\"logo\">News.</a></div><button id=\"theme-btn\" class=\"ctrl-btn\" onclick=\"toggleTheme()\">☾ Dark</button></div></nav><div class=\"art\"><span class=\"tag-lg\" style=\"background:{col}30;color:{c};\">{cat}</span><h1 class=\"atitle\">{ttl}</h1><div class=\"ameta\"><strong>{src}</strong> &#x2022; {date}</div>{img}<a href=\"{link}\" class=\"link\" target=\"_blank\" rel=\"noopener\">Open original &#8599;</a><div id=\"article-body\" class=\"abody\"{auto_fetch}>{body_html}</div></div></body></html>",
         t = esc(&s.title),
         css = make_css(),
         col = color,
         c = color,
         cat = esc(&s.category),
-        ttl = ttl,
+        ttl = esc(&s.title.chars().take(200).collect::<String>()),
         src = esc(&s.source_name),
-        date = s.pub_date.as_deref().unwrap_or("Recently"),
-        link = &s.link,
+        date = s.pub_date.map(time_tag).unwrap_or_default(),
+        link = esc(&s.link),
         auto_fetch = auto_fetch,
         body_html = body_html
     )
@@ -1025,184 +1191,144 @@ fn make_css() -> String {
 
 async fn index_handler(
     State(state): State<AppState>,
-    Query(q): Query<PageQuery>,
-) -> impl IntoResponse {
-    let stories = state.stories.lock().unwrap();
-    let all = &*stories;
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    for s in all {
-        *counts.entry(s.category.clone()).or_default() += 1;
-    }
-    let mut cats: Vec<_> = counts.into_iter().map(|(n, _)| n).collect();
-    cats.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
-
-    let filtered: Vec<Story> = match q.category.as_deref() {
-        Some("all") | None => all.to_vec(),
-        Some(cat) => all.iter().filter(|s| s.category == *cat).cloned().collect(),
+    Query(query): Query<PageQuery>,
+) -> Html<String> {
+    let (stories, cats, last_updated, failed_sources, refreshing) = {
+        let feed = state.feed.lock().unwrap();
+        let mut cats = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut stories = Vec::new();
+        for story in feed.stories().filter(|story| seen.insert(&story.link)) {
+            cats.insert(story.category.clone());
+            match query.category.as_deref() {
+                None | Some("" | "all") => stories.push(story.clone()),
+                Some(category) if category == story.category => stories.push(story.clone()),
+                _ => {}
+            }
+        }
+        let mut cats: Vec<_> = cats.into_iter().collect();
+        cats.sort();
+        (
+            stories,
+            cats,
+            feed.last_updated,
+            feed.failed_sources,
+            state.refresh_lock.try_lock().is_err(),
+        )
     };
-    render_index(&filtered, &cats, q.category.as_deref().unwrap_or(""))
+
+    render_index(
+        &stories,
+        &cats,
+        &query,
+        last_updated,
+        failed_sources,
+        refreshing,
+    )
 }
 
 async fn refresh_handler(
     State(state): State<AppState>,
-    Query(q): Query<PageQuery>,
-) -> impl IntoResponse {
-    refresh(&state).await;
-
-    let stories = state.stories.lock().unwrap();
-    let all = &*stories;
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    for s in all {
-        *counts.entry(s.category.clone()).or_default() += 1;
+    Query(query): Query<PageQuery>,
+) -> Redirect {
+    if let Ok(guard) = state.refresh_lock.clone().try_lock_owned() {
+        tokio::spawn(async move { refresh(&state, guard).await });
     }
-    let mut cats: Vec<_> = counts.into_iter().map(|(n, _)| n).collect();
-    cats.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+    Redirect::to(&feed_url(query.category.as_deref(), query.sort))
+}
 
-    let filtered: Vec<Story> = match q.category.as_deref() {
-        Some("all") | None => all.to_vec(),
-        Some(cat) => all.iter().filter(|s| s.category == *cat).cloned().collect(),
-    };
-
-    render_index(&filtered, &cats, q.category.as_deref().unwrap_or(""))
+async fn refresh_status(State(state): State<AppState>) -> axum::Json<serde_json::Value> {
+    axum::Json(serde_json::json!({ "refreshing": state.refresh_lock.try_lock().is_err() }))
 }
 
 async fn article_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let stories = state.stories.lock().unwrap();
-    match stories.iter().find(|s| s.slug() == id) {
-        Some(s) => Html(render_article(s)).into_response(),
+    let story = state
+        .feed
+        .lock()
+        .unwrap()
+        .stories()
+        .find(|s| s.slug() == id)
+        .cloned();
+    match story {
+        Some(s) => Html(render_article(&s)).into_response(),
         None => (
             StatusCode::NOT_FOUND,
-            Html("<h1>Not Found</h1><a href='/'>Back</a>".to_string()),
+            Html("<h1>Not Found</h1><a href='/'>Back</a>"),
         )
             .into_response(),
     }
 }
 
-#[derive(serde::Deserialize)]
-struct ImageQuery {
-    link: Option<String>,
-}
-
 #[axum::debug_handler]
 async fn article_image_handler(
     State(state): State<AppState>,
-    Query(q): Query<ImageQuery>,
-) -> impl IntoResponse {
-    let Some(link) = q.link else {
-        return (
-            StatusCode::BAD_REQUEST,
-            axum::response::Json(serde_json::json!({"error": "missing link"})),
-        )
-            .into_response();
-    };
-
-    // Check cache first - release lock before async work
-    let cached_img = {
-        let stories = state.stories.lock().unwrap();
-        stories
-            .iter()
-            .find(|s| s.link == link)
-            .and_then(|s| s.image_url.clone())
-    };
-
-    if let Some(img) = cached_img {
-        return axum::response::Json(serde_json::json!({"url": img})).into_response();
+    Path(id): Path<String>,
+) -> Result<axum::Json<serde_json::Value>, StatusCode> {
+    let story = state
+        .feed
+        .lock()
+        .unwrap()
+        .stories()
+        .find(|s| s.slug() == id)
+        .cloned()
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if let Some(image) = story.image_url {
+        return Ok(axum::Json(serde_json::json!({ "url": image })));
     }
 
-    // Fetch article and extract image
-    match extract_article_image(&link).await {
-        Some(img_url) => {
-            // Update cache with extracted image
-            let mut stories = state.stories.lock().unwrap();
-            if let Some(story) = stories.iter_mut().find(|s| s.link == link) {
-                story.image_url = Some(img_url.clone());
-            }
-            axum::response::Json(serde_json::json!({"url": img_url})).into_response()
-        }
-        None => {
-            warn!("No image found for: {}", link);
-            (
-                StatusCode::NOT_FOUND,
-                axum::response::Json(serde_json::json!({"error": "no image"})),
-            )
-                .into_response()
-        }
+    let html = fetch_article_html(&state.article_client, &story.link)
+        .await
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let image = extract_image_from_html(&html).ok_or(StatusCode::NOT_FOUND)?;
+    let mut feed = state.feed.lock().unwrap();
+    for item in feed.stories_mut().filter(|item| item.link == story.link) {
+        item.image_url.get_or_insert_with(|| image.clone());
     }
+    Ok(axum::Json(serde_json::json!({ "url": image })))
 }
 
 async fn fetch_article_handler(
     State(state): State<AppState>,
-    Path(slug): Path<String>,
-) -> impl IntoResponse {
-    let (cached_body, link) = {
-        let stories = state.stories.lock().unwrap();
-        match stories.iter().find(|s| s.slug() == slug) {
-            Some(s) => (s.fetched_body.clone(), Some(s.link.clone())),
-            None => (None, None),
-        }
+    Path(id): Path<String>,
+) -> Result<Html<String>, StatusCode> {
+    let story = state
+        .feed
+        .lock()
+        .unwrap()
+        .stories()
+        .find(|s| s.slug() == id)
+        .cloned()
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if let Some(body) = story.fetched_body {
+        return Ok(Html(body));
+    }
+
+    let body = fetch_article_html(&state.article_client, &story.link)
+        .await
+        .and_then(|html| extract_article_body(&html));
+    let Some(body) = body else {
+        return Ok(Html(article_fallback(&story)));
     };
-
-    if let Some(body) = cached_body {
-        return Html(body);
+    let mut feed = state.feed.lock().unwrap();
+    for item in feed.stories_mut().filter(|item| item.link == story.link) {
+        item.fetched_body.get_or_insert_with(|| body.clone());
     }
-
-    let Some(link) = link else {
-        warn!(
-            "fetch_article_handler: Article not found for slug: {}",
-            slug
-        );
-        return Html(
-            "<p class=\"abody-p\" style=\"color:#ef4444;\">Article not found.</p>".to_string(),
-        );
-    };
-
-    if link == "#" || link.is_empty() {
-        warn!(
-            "fetch_article_handler: No link available for slug: {}",
-            slug
-        );
-        return Html(
-            "<p class=\"abody-p\" style=\"color:#ef4444;\">No link available for this article.</p>"
-                .to_string(),
-        );
-    }
-
-    warn!("Fetching article: {}", link);
-    let body = fetch_article_body(&link).await;
-
-    {
-        let mut stories = state.stories.lock().unwrap();
-        if let Some(story) = stories.iter_mut().find(|s| s.slug() == slug) {
-            story.fetched_body = Some(body.clone());
-        }
-    }
-
-    Html(body)
+    Ok(Html(body))
 }
 
-async fn fallback_handler(State(state): State<AppState>, Path(path): Path<String>) -> Html<String> {
-    match path.split_once('/') {
-        Some(("article", slug)) => {
-            let stories = state.stories.lock().unwrap();
-            match stories.iter().find(|s| s.slug() == slug) {
-                Some(s) => Html(render_article(s)),
-                None => Html("<h1>Not Found</h1><a href=\"/\">Back to feed</a>".to_string()),
-            }
-        }
-        _ => {
-            let stories = state.stories.lock().unwrap();
-            let all = &*stories;
-            let mut counts: HashMap<String, usize> = HashMap::new();
-            for s in all {
-                *counts.entry(s.category.clone()).or_default() += 1;
-            }
-            let cats: Vec<String> = counts.into_iter().map(|(n, _)| n).collect();
-            render_index(&all.to_vec(), &cats, "")
-        }
-    }
+fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/", get(index_handler))
+        .route("/refresh", post(refresh_handler))
+        .route("/refresh/status", get(refresh_status))
+        .route("/article/{id}", get(article_handler))
+        .route("/article/fetch/{slug}", get(fetch_article_handler))
+        .route("/article/image/{id}", get(article_image_handler))
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
 }
 
 #[tokio::main]
@@ -1214,30 +1340,190 @@ async fn main() {
         )
         .init();
     let state = AppState {
-        stories: Arc::new(Mutex::new(Vec::new())),
+        feed: Arc::new(Mutex::new(FeedSnapshot::default())),
+        refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+        feed_client: Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("feed client configuration"),
+        article_client: article_client(),
     };
 
     tokio::spawn({
         let s = state.clone();
         async move {
-            refresh(&s).await;
             loop {
+                if let Ok(guard) = s.refresh_lock.clone().try_lock_owned() {
+                    refresh(&s, guard).await;
+                }
                 sleep(Duration::from_secs(900)).await;
-                refresh(&s).await;
             }
         }
     });
 
-    let app = Router::new()
-        .route("/", get(index_handler))
-        .route("/refresh", get(refresh_handler))
-        .route("/article/{id}", get(article_handler))
-        .route("/article/fetch/{slug}", get(fetch_article_handler))
-        .route("/article/image", get(article_image_handler))
-        .fallback(fallback_handler)
-        .layer(TraceLayer::new_for_http())
-        .with_state(state);
+    let app = router(state);
     info!("Server starting on http://0.0.0.0:3000 (press Ctrl+C to stop)");
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
     axum::serve(listener, app).await.unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+
+    fn story(title: &str, link: &str, date: &str) -> Story {
+        Story {
+            title: title.to_owned(),
+            link: link.to_owned(),
+            description: Some("A useful summary.".to_owned()),
+            content: None,
+            image_url: None,
+            source_name: "BBC News".to_owned(),
+            category: "World".to_owned(),
+            pub_date: parse_publication_date(date),
+            fetched_body: None,
+        }
+    }
+
+    #[test]
+    fn article_fetch_allows_only_publisher_web_urls() {
+        for (url, expected) in [
+            ("https://www.bbc.com/news", true),
+            ("https://arstechnica.com/story", true),
+            ("http://localhost/", false),
+            ("https://example.com/story", false),
+            ("https://www.bbc.com.example.com/story", false),
+            ("https://www.bbc.com:8443/news", false),
+            ("https://account@www.bbc.com/news", false),
+        ] {
+            assert_eq!(
+                web_url(url).is_some_and(|url| is_publisher_url(&url)),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn refresh_retains_failed_sources_and_cached_article_data() {
+        let mut feed = FeedSnapshot::default();
+        let mut old = story("Older BBC story", "https://bbc.com/one", "");
+        old.fetched_body = Some(p_tag("Cached body"));
+        old.image_url = Some("https://bbc.com/image.jpg".to_string());
+        let npr = story("NPR story", "https://npr.org/two", "");
+        feed.apply_refresh(vec![
+            ("BBC News", Some(vec![old.clone()])),
+            ("NPR", Some(vec![npr])),
+        ]);
+
+        let new = story("Updated headline", &old.link, "");
+        feed.apply_refresh(vec![("BBC News", Some(vec![new])), ("NPR", None)]);
+        let updated = feed.stories().find(|s| s.link == old.link).unwrap();
+        assert_eq!(updated.title, "Updated headline");
+        assert_eq!(updated.fetched_body, old.fetched_body);
+        assert_eq!(updated.image_url, old.image_url);
+        assert!(feed.stories().any(|s| s.title == "NPR story"));
+        assert_eq!(feed.failed_sources, 1);
+
+        let last_success = feed.last_updated;
+        feed.apply_refresh(vec![("BBC News", None), ("NPR", None)]);
+        assert_eq!(feed.last_updated, last_success);
+        assert_eq!(feed.stories().count(), 2);
+    }
+
+    #[test]
+    fn article_text_stays_escaped_and_unicode_titles_render() {
+        let extracted =
+            extract_article_body("<article><p>&lt;example&gt; &amp; text</p></article>");
+        assert_eq!(
+            extracted.as_deref(),
+            Some(r#"<p class="abody-p">&lt;example&gt; &amp; text</p>"#)
+        );
+        assert!(extract_article_body("<article><p> </p></article>").is_none());
+
+        let title = format!("{}📰", "a".repeat(199));
+        let article = story(&title, "https://www.bbc.com/news", "");
+        let html = render_article(&article);
+        assert!(html.contains(&format!(r#"<h1 class="atitle">{title}</h1>"#)));
+    }
+
+    #[tokio::test]
+    async fn routes_preserve_sort_on_refresh_and_keep_unavailable_article_summary() {
+        let older = story(
+            "Older article",
+            "https://example.com/older",
+            "2026-12-22T14:00:00+02:00",
+        );
+        let newer = story(
+            "Newer article",
+            "https://example.com/newer",
+            "Tue, 22 Dec 2026 13:00:00 +0000",
+        );
+        let undated = story("Undated article", "https://example.com/undated", "");
+        let slug = newer.slug();
+        let mut feed = FeedSnapshot::default();
+        feed.apply_refresh(vec![("BBC News", Some(vec![older, undated, newer]))]);
+        let state = AppState {
+            feed: Arc::new(Mutex::new(feed)),
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            feed_client: Client::new(),
+            article_client: article_client(),
+        };
+        let active_refresh = state.refresh_lock.clone().lock_owned().await;
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/?category=World&sort=latest")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let html = std::str::from_utf8(&body).unwrap();
+        assert!(html.find("Newer article").unwrap() < html.find("Older article").unwrap());
+        assert!(html.find("Older article").unwrap() < html.find("Undated article").unwrap());
+        assert!(html.contains("data-refreshing"));
+        assert!(html.contains("/refresh?category=World&amp;sort=latest"));
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/refresh?category=World&sort=latest")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers()["location"],
+            "/?category=World&sort=latest"
+        );
+        drop(active_refresh);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/article/fetch/{slug}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let html = std::str::from_utf8(&body).unwrap();
+        assert!(html.contains("A useful summary."));
+        assert!(html.contains("Full text is unavailable here."));
+    }
 }
