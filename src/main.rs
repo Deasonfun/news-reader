@@ -1,7 +1,7 @@
 use axum::{
-    Router,
+    Form, Router,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse, Redirect},
     routing::{get, post},
 };
@@ -116,6 +116,61 @@ struct PageQuery {
     sort: StorySort,
 }
 
+const SETTINGS_COOKIE: &str = "news_reader_settings";
+
+#[derive(Deserialize)]
+struct ReaderSettings {
+    #[serde(default)]
+    show_unsupported: bool,
+    #[serde(default)]
+    open_unsupported: bool,
+}
+
+impl Default for ReaderSettings {
+    fn default() -> Self {
+        Self {
+            show_unsupported: true,
+            open_unsupported: false,
+        }
+    }
+}
+
+impl ReaderSettings {
+    fn from_headers(headers: &HeaderMap) -> Self {
+        let value = headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(';'))
+            .filter_map(|pair| pair.trim().split_once('='))
+            .find_map(|(name, value)| (name == SETTINGS_COOKIE).then_some(value));
+        match value {
+            Some("00") => Self {
+                show_unsupported: false,
+                open_unsupported: false,
+            },
+            Some("01") => Self {
+                show_unsupported: false,
+                open_unsupported: true,
+            },
+            Some("10") => Self::default(),
+            Some("11") => Self {
+                show_unsupported: true,
+                open_unsupported: true,
+            },
+            _ => Self::default(),
+        }
+    }
+
+    fn cookie(&self) -> String {
+        format!(
+            "{SETTINGS_COOKIE}={}{}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax",
+            u8::from(self.show_unsupported),
+            u8::from(self.open_unsupported),
+        )
+    }
+}
+
 fn feed_url(category: Option<&str>, sort: StorySort) -> String {
     let mut url = Url::parse("http://localhost/").unwrap();
     {
@@ -216,14 +271,25 @@ fn is_publisher_url(url: &Url) -> bool {
         && url.port().is_none()
         && url.username().is_empty()
         && url.password().is_none()
-        && url.host_str().is_some_and(|host| {
-            PUBLISHERS.iter().any(|domain| {
-                host == *domain
-                    || host
-                        .strip_suffix(domain)
-                        .is_some_and(|prefix| prefix.ends_with('.'))
-            })
-        })
+        && url
+            .host_str()
+            .is_some_and(|host| PUBLISHERS.iter().any(|domain| matches_domain(host, domain)))
+}
+
+fn supports_inline_reading(story: &Story) -> bool {
+    web_url(&story.link).is_some_and(|url| {
+        is_publisher_url(&url)
+            && !url
+                .domain()
+                .is_some_and(|host| matches_domain(host, "nytimes.com"))
+    })
+}
+
+fn matches_domain(host: &str, domain: &str) -> bool {
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
 fn article_client() -> Client {
@@ -1046,6 +1112,30 @@ fn time_tag(date: DateTime<Utc>) -> String {
     )
 }
 
+fn settings_menu(query: &PageQuery, settings: &ReaderSettings) -> String {
+    let destination = feed_url(query.category.as_deref(), query.sort);
+    format!(
+        r#"<details class="settings"><summary class="ctrl-btn">Settings</summary>
+        <form class="settings-form" method="post" action="/settings{destination}">
+            <label><input type="checkbox" name="show_unsupported" value="true"{show}> Show unsupported articles</label>
+            <label><input type="checkbox" name="open_unsupported" value="true"{open}> Open unsupported articles in browser</label>
+            <p>Unsupported articles are available on the publisher’s site.</p>
+            <button type="submit" class="ctrl-btn">Save settings</button>
+        </form></details>"#,
+        destination = esc(&destination[1..]),
+        show = if settings.show_unsupported {
+            " checked"
+        } else {
+            ""
+        },
+        open = if settings.open_unsupported {
+            " checked"
+        } else {
+            ""
+        },
+    )
+}
+
 fn render_index(
     stories: &[Story],
     cats: &[String],
@@ -1053,6 +1143,7 @@ fn render_index(
     last_updated: Option<DateTime<Utc>>,
     failed_sources: usize,
     refreshing: bool,
+    settings: &ReaderSettings,
 ) -> Html<String> {
     let current = query
         .category
@@ -1129,9 +1220,25 @@ fn render_index(
         let title = s.title.chars().take(140).collect::<String>();
         let date = s.pub_date.map(time_tag).unwrap_or_default();
 
+        let (href, external) = if settings.open_unsupported && !supports_inline_reading(s) {
+            (
+                esc(&s.link),
+                format!(
+                    r#" target="_blank" rel="noopener" aria-label="{} (opens on the publisher’s site in a new tab)""#,
+                    esc(&s.title)
+                ),
+            )
+        } else {
+            (format!("/article/{}", s.slug()), String::new())
+        };
+        let arrow = if external.is_empty() {
+            ""
+        } else {
+            r#" <span aria-hidden="true">↗</span>"#
+        };
+
         cards.push_str(&format!(
-            "<a class=\"card\" href=\"/article/{slug}\">{img_placeholder}<div class=\"cb\"><span class=\"cs\">{src}</span><h2 class=\"ct\">{ttl}</h2><p class=\"cd\">{desc}</p><div class=\"cf\"><span class=\"tag\" style=\"background:{bg};color:{c};\">{cat}</span><span>{date}</span></div></div></a>",
-            slug = s.slug(),
+            "<a class=\"card\" href=\"{href}\"{external}>{img_placeholder}<div class=\"cb\"><span class=\"cs\">{src}</span><h2 class=\"ct\">{ttl}{arrow}</h2><p class=\"cd\">{desc}</p><div class=\"cf\"><span class=\"tag\" style=\"background:{bg};color:{c};\">{cat}</span><span>{date}</span></div></div></a>",
             img_placeholder = img_placeholder,
             src = esc(&s.source_name),
             ttl = esc(&title),
@@ -1153,7 +1260,9 @@ fn render_index(
         format!("<div class=\"grid\">{}</div>", cards)
     };
     let css = make_css()
-        + ".feed-controls{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px}.feed-status{font-size:.875rem}.sort-links{display:flex}";
+        + ".feed-controls{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px}.feed-status{font-size:.875rem}.sort-links{display:flex}"
+        + ".settings{position:relative}.settings summary{list-style:none;line-height:normal}.settings-form{position:absolute;right:0;top:calc(100% + 8px);width:min(340px,calc(100vw - 32px));max-height:calc(100vh - 64px);overflow:auto;display:grid;gap:14px;padding:16px;border:1px solid #e5e5ea;border-radius:12px;background:#fff;box-shadow:0 8px 24px rgba(0,0,0,.15)}.settings-form label{display:flex;align-items:baseline;gap:8px;cursor:pointer}.settings-form p{font-size:.875rem;color:#6e6e73}.settings-form button{justify-self:start}html.dark-mode .settings-form{background:#1b1f27;border-color:#394154}html.dark-mode .settings-form p{color:#aab2c0}.feed-actions{display:flex;gap:8px;align-items:center}@media(max-width:520px){.ti{padding:0 12px}.feed-actions{gap:6px}.feed-actions .ctrl-btn{padding:7px 8px}.settings-form{position:fixed;right:12px;top:60px}}";
+    let settings_menu = settings_menu(query, settings);
     let page_js = r#"document.addEventListener('DOMContentLoaded', function() {
     if (document.querySelector('[data-refreshing]')) {
         async function checkRefresh() {
@@ -1223,7 +1332,7 @@ window.addEventListener('load',function(){
     if(b){ b.textContent=document.documentElement.classList.contains('dark-mode')?'☀ Light':'☾ Dark'; }
 });"#;
     Html(format!(
-        r#"<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><title>News</title><style>{css}</style><script>{page_js}</script></head><body><nav class="topbar"><div class="ti"><a href="/" class="logo">News<i>.</i></a><div style="display:flex;gap:8px;align-items:center;"><button id="theme-btn" class="ctrl-btn" onclick="toggleTheme()">☾ Dark</button><form method="post" action="{refresh_action}"><button type="submit" class="ctrl-btn"{refresh_disabled}>⟳ Refresh</button></form></div></div></nav><nav class="tabs" aria-label="Categories"><div class="tbi">{tabs}</div></nav><main class="main"><div class="feed-controls">{sort_links}<p class="feed-status" role="status"{refresh_marker}>{refresh_status}</p></div>{body_content}</main><footer>News Aggregator — Stories from around the web.</footer></body></html>"#,
+        r#"<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><title>News</title><style>{css}</style><script>{page_js}</script></head><body><nav class="topbar"><div class="ti"><a href="/" class="logo">News<i>.</i></a><div class="feed-actions"><button id="theme-btn" class="ctrl-btn" onclick="toggleTheme()">☾ Dark</button>{settings_menu}<form method="post" action="{refresh_action}"><button type="submit" class="ctrl-btn"{refresh_disabled}>⟳ Refresh</button></form></div></div></nav><nav class="tabs" aria-label="Categories"><div class="tbi">{tabs}</div></nav><main class="main"><div class="feed-controls">{sort_links}<p class="feed-status" role="status"{refresh_marker}>{refresh_status}</p></div>{body_content}</main><footer>News Aggregator — Stories from around the web.</footer></body></html>"#,
         refresh_action = esc(&refresh_action),
         refresh_disabled = if refreshing { " disabled" } else { "" },
         refresh_marker = if refreshing { " data-refreshing" } else { "" },
@@ -1264,7 +1373,7 @@ fn render_article(s: &Story) -> String {
         String::new()
     };
 
-    let can_fetch = web_url(&s.link).is_some_and(|url| is_publisher_url(&url));
+    let can_fetch = supports_inline_reading(s);
     let body_html = if let Some(body) = &s.fetched_body {
         body.clone()
     } else if can_fetch {
@@ -1339,13 +1448,19 @@ fn make_css() -> String {
 async fn index_handler(
     State(state): State<AppState>,
     Query(query): Query<PageQuery>,
-) -> Html<String> {
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let settings = ReaderSettings::from_headers(&headers);
     let (stories, cats, last_updated, failed_sources, refreshing) = {
         let feed = state.feed.lock().unwrap();
         let mut cats = HashSet::new();
         let mut seen = HashSet::new();
         let mut stories = Vec::new();
-        for story in feed.stories().filter(|story| seen.insert(&story.link)) {
+        for story in feed
+            .stories()
+            .filter(|story| settings.show_unsupported || supports_inline_reading(story))
+            .filter(|story| seen.insert(&story.link))
+        {
             cats.insert(story.category.clone());
             match query.category.as_deref() {
                 None | Some("" | "all") => stories.push(story.clone()),
@@ -1364,13 +1479,30 @@ async fn index_handler(
         )
     };
 
-    render_index(
-        &stories,
-        &cats,
-        &query,
-        last_updated,
-        failed_sources,
-        refreshing,
+    (
+        [
+            (header::CACHE_CONTROL, "private, no-cache"),
+            (header::VARY, "Cookie"),
+        ],
+        render_index(
+            &stories,
+            &cats,
+            &query,
+            last_updated,
+            failed_sources,
+            refreshing,
+            &settings,
+        ),
+    )
+}
+
+async fn settings_handler(
+    Query(query): Query<PageQuery>,
+    Form(settings): Form<ReaderSettings>,
+) -> impl IntoResponse {
+    (
+        [(header::SET_COOKIE, settings.cookie())],
+        Redirect::to(&feed_url(query.category.as_deref(), query.sort)),
     )
 }
 
@@ -1449,6 +1581,12 @@ async fn fetch_article_handler(
         .find(|s| s.slug() == id)
         .cloned()
         .ok_or(StatusCode::NOT_FOUND)?;
+    if !supports_inline_reading(&story) {
+        return Ok(Html(article_fallback(
+            &story,
+            &ArticleUnavailable::Unsupported,
+        )));
+    }
     if let Some(body) = story.fetched_body {
         return Ok(Html(body));
     }
@@ -1478,6 +1616,7 @@ async fn fetch_article_handler(
 fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index_handler))
+        .route("/settings", post(settings_handler))
         .route("/refresh", post(refresh_handler))
         .route("/refresh/status", get(refresh_status))
         .route("/article/{id}", get(article_handler))
@@ -1687,6 +1826,101 @@ mod tests {
         let article = story(&title, "https://www.bbc.com/news", "");
         let html = render_article(&article);
         assert!(html.contains(&format!(r#"<h1 class="atitle">{title}</h1>"#)));
+    }
+
+    #[tokio::test]
+    async fn unsupported_story_settings_persist_and_control_feed_links() {
+        let supported = story("BBC headline", "https://www.bbc.com/news/example", "");
+        let mut unsupported = story("NYT headline", "https://www.nytimes.com/world/example", "");
+        unsupported.source_name = "NYTimes".to_string();
+        let bbc_path = format!("/article/{}", supported.slug());
+        let nyt_path = format!("/article/{}", unsupported.slug());
+        let mut feed = FeedSnapshot::default();
+        feed.apply_refresh(vec![
+            ("BBC News", Some(vec![supported])),
+            ("NYTimes", Some(vec![unsupported])),
+        ]);
+        let app = router(AppState {
+            feed: Arc::new(Mutex::new(feed)),
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            feed_client: Client::new(),
+            article_client: article_client(),
+        });
+
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let html = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let html = std::str::from_utf8(&html).unwrap();
+        assert!(html.contains("Show unsupported articles"));
+        assert!(html.contains("Open unsupported articles in browser"));
+        assert!(html.contains(&nyt_path));
+        assert!(html.contains(&bbc_path));
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(&nyt_path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let html = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let html = std::str::from_utf8(&html).unwrap();
+        assert!(html.contains("A useful summary."));
+        assert!(html.contains("Read on NYTimes"));
+        assert!(!html.contains(" data-article-url="));
+
+        for (form, visible) in [
+            ("show_unsupported=true&open_unsupported=true", true),
+            ("open_unsupported=true", false),
+            ("", false),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/settings?category=World&sort=latest")
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .body(Body::from(form))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            assert_eq!(
+                response.headers()[header::LOCATION],
+                "/?category=World&sort=latest"
+            );
+            let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
+            let session = cookie.split(';').next().unwrap();
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/?category=World&sort=latest")
+                        .header(header::COOKIE, session)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.headers()[header::VARY], "Cookie");
+            let html = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let html = std::str::from_utf8(&html).unwrap();
+            assert_eq!(html.contains("NYT headline"), visible);
+            assert_eq!(
+                html.contains(r#"href="https://www.nytimes.com/world/example" target="_blank""#),
+                visible
+            );
+            assert!(html.contains(&bbc_path));
+            assert!(!html.contains(&nyt_path));
+        }
     }
 
     #[tokio::test]
