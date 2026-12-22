@@ -413,23 +413,24 @@ fn extract_any_img_url(doc: &scraper::Html) -> Option<String> {
     None
 }
 
-fn is_valid_image_url(url: &str) -> bool {
-    let lower = url.to_lowercase();
-    if web_url(url).is_none() {
+fn is_valid_image_url(value: &str) -> bool {
+    let Some(url) = web_url(value) else {
+        return false;
+    };
+    let path = url.path().to_ascii_lowercase();
+    // Exclude icons, favicons, and tiny images.
+    if path.contains("/icon") || path.contains("/favicon") || path.contains("-32x") {
         return false;
     }
-    // Exclude icons, favicons, tiny images
-    if lower.contains("/icon") || lower.contains("/favicon") || lower.contains("-32x") {
-        return false;
-    }
-    // Accept common image extensions or URL patterns
-    [".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".bmp"]
-        .iter()
-        .any(|ext| lower.ends_with(ext))
-        || lower.contains("?image")
-        || lower.contains("/images/")
-        || lower.contains("/img/")
-        || lower.contains("/photo/")
+    [
+        ".jpg", ".jpeg", ".png", ".webp", ".avif", ".gif", ".svg", ".bmp",
+    ]
+    .iter()
+    .any(|ext| path.ends_with(ext))
+        || url.query().is_some_and(|query| query.starts_with("image"))
+        || ["/images/", "/img/", "/photo/"]
+            .iter()
+            .any(|part| path.contains(part))
 }
 
 fn extract_article_body(html: &str) -> Option<String> {
@@ -752,6 +753,45 @@ const FEEDS: &[FeedDef] = &[
     },
 ];
 
+fn feed_image(item: &rss::Item, base: &Url, media_prefix: &str) -> Option<String> {
+    let resolve = |value: &str| base.join(value).ok().and_then(|url| web_url(url.as_str()));
+    if let Some(image) = item
+        .enclosure()
+        .filter(|e| e.mime_type.starts_with("image/"))
+        .and_then(|e| resolve(&e.url))
+    {
+        return Some(image.to_string());
+    }
+
+    let media = item.extensions().get(media_prefix)?;
+    let group_media = media
+        .get("group")
+        .into_iter()
+        .flatten()
+        .map(|group| group.children());
+    for fields in std::iter::once(media).chain(group_media) {
+        for field in ["content", "thumbnail"] {
+            for element in fields.get(field).into_iter().flatten() {
+                let Some(url) = element.attrs().get("url").and_then(|value| resolve(value)) else {
+                    continue;
+                };
+                let is_image = match (
+                    element.attrs().get("medium").map(String::as_str),
+                    element.attrs().get("type").map(String::as_str),
+                ) {
+                    (Some(medium), _) => medium == "image",
+                    (None, Some(mime)) => mime.starts_with("image/"),
+                    (None, None) => field == "thumbnail" || is_valid_image_url(url.as_str()),
+                };
+                if is_image {
+                    return Some(url.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 async fn fetch_feed(client: &Client, def: &FeedDef) -> Option<Vec<Story>> {
     let result = async {
         let body = client
@@ -774,6 +814,17 @@ async fn fetch_feed(client: &Client, def: &FeedDef) -> Option<Vec<Story>> {
         }
     };
 
+    let media_prefix = channel
+        .namespaces()
+        .iter()
+        .find_map(|(prefix, namespace)| {
+            matches!(
+                namespace.trim_end_matches('/'),
+                "http://search.yahoo.com/mrss" | "https://search.yahoo.com/mrss"
+            )
+            .then_some(prefix.as_str())
+        })
+        .unwrap_or("media");
     Some(
         channel
             .items()
@@ -785,11 +836,7 @@ async fn fetch_feed(client: &Client, def: &FeedDef) -> Option<Vec<Story>> {
                     return None;
                 }
                 let link = web_url(item.link()?)?;
-                let image_url = item
-                    .enclosure()
-                    .filter(|image| image.mime_type.starts_with("image/"))
-                    .and_then(|image| web_url(&image.url))
-                    .map(|url| url.to_string());
+                let image_url = feed_image(item, &link, media_prefix);
                 let mut story = Story {
                     title: title.to_owned(),
                     link: link.to_string(),
@@ -1002,7 +1049,7 @@ fn render_index(
             )
         } else {
             format!(
-                "<img class=\"ci lazy-img\" alt=\"\" data-story=\"{}\">",
+                "<img class=\"ci lazy-img\" alt=\"\" hidden data-story=\"{}\">",
                 s.slug()
             )
         };
@@ -1056,33 +1103,34 @@ fn render_index(
         window.setTimeout(checkRefresh, 1000);
     }
 
-    let lazyImages = document.querySelectorAll('.lazy-img');
-    if (lazyImages.length === 0) return;
+    const lazyImages = document.querySelectorAll('.lazy-img');
+    document.querySelectorAll('.ci').forEach(img => {
+        img.addEventListener('load', () => { img.hidden = false; });
+        img.addEventListener('error', () => { img.hidden = true; });
+        if (img.hasAttribute('src') && img.complete && !img.naturalWidth) img.hidden = true;
+    });
+    if (lazyImages.length === 0 || !('IntersectionObserver' in window)) return;
 
-    async function loadImage(imgEl) {
+    async function loadImage(img) {
         try {
-            let resp = await fetch('/article/image/' + encodeURIComponent(imgEl.dataset.story));
-            if (!resp.ok) return;
-            let data = await resp.json();
-            if (data.url) {
-                imgEl.src = data.url;
-                imgEl.classList.add('loaded');
-            }
-        } catch(e) {
-            console.warn('Failed to load article image:', e);
+            const response = await fetch('/article/image/' + encodeURIComponent(img.dataset.story));
+            if (!response.ok) return;
+            const {url} = await response.json();
+            if (url) img.src = url;
+        } catch (error) {
+            console.warn('Failed to load article image:', error);
         }
     }
 
-    let observer = new IntersectionObserver((entries) => {
+    const observer = new IntersectionObserver(entries => {
         entries.forEach(entry => {
-            if (entry.isIntersecting) {
-                loadImage(entry.target);
-                observer.unobserve(entry.target);
-            }
+            if (!entry.isIntersecting) return;
+            observer.unobserve(entry.target);
+            loadImage(entry.target.querySelector('.lazy-img'));
         });
-    }, { rootMargin: '100px' });
+    }, {rootMargin: '100px'});
 
-    lazyImages.forEach(img => observer.observe(img));
+    lazyImages.forEach(img => observer.observe(img.closest('.card')));
 });
 
 function applyTheme(){
@@ -1186,7 +1234,7 @@ applyTheme();window.addEventListener('load',function(){var b=document.getElement
 }
 
 fn make_css() -> String {
-    "body{font-family:-apple-system,BlinkMacSystemFont,'SF Pro Display','Segoe UI',sans-serif;background:#f5f5f7;color:#1d1d1f;line-height:1.5;-webkit-font-smoothing:antialiased;transition:background .2s,color .2s}*{margin:0;padding:0;box-sizing:border-box}.topbar{position:sticky;top:0;z-index:100;background:rgba(245,245,247,.85);backdrop-filter:blur(20px);border-bottom:1px solid #e5e5ea}.ti{max-width:1400px;margin:0 auto;padding:0 24px;height:56px;display:flex;align-items:center;justify-content:space-between}.logo{font-size:22px;font-weight:700;color:#1d1d1f;text-decoration:none;letter-spacing:-.5px}.logo i{color:#0071e3;font-style:normal}.ctrl-btn{background:#fff;border:1px solid #e5e5ea;border-radius:10px;padding:8px 12px;font-size:14px;cursor:pointer;color:#1d1d1f}.tabs{background:rgba(245,245,247,.85);backdrop-filter:blur(20px)}.tbi{max-width:1400px;margin:0 auto;padding:0 24px;display:flex;gap:4px;overflow-x:auto;scrollbar-width:none}.tbi::-webkit-scrollbar{display:none}.tab{padding:12px 18px;font-size:14px;font-weight:500;color:#6e6e73;background:none;border:none;white-space:nowrap;cursor:pointer;border-bottom:2px solid transparent;transition:all .2s}.tab:hover{color:#1d1d1f}.tab.active{color:#0071e3;border-bottom-color:#0071e3}.main{max-width:1400px;margin:0 auto;padding:24px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:20px;margin-bottom:32px}.card{background:#fff;border-radius:16px;overflow:hidden;box-shadow:0 2px 12px rgba(0,0,0,.08);transition:all .3s;text-decoration:none;color:inherit;display:flex;flex-direction:column}.card:hover{transform:translateY(-4px);box-shadow:0 8px 30px rgba(0,0,0,.12)}.ci{width:100%;height:190px;object-fit:cover;background:linear-gradient(135deg,#e8f0fe,#f5f5f7)}.ci.lazy-img{opacity:.6;transition:opacity .3s ease}.ci.lazy-img.loaded{opacity:1}.cb{padding:18px;flex:1;display:flex;flex-direction:column}.cs{font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.5px;color:#0071e3;margin-bottom:8px}.ct{font-size:17px;font-weight:650;line-height:1.35;letter-spacing:-.2px;margin-bottom:10px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}.cd{font-size:14px;color:#6e6e73;line-height:1.5;flex:1;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}.cf{padding-top:14px;margin-top:auto;font-size:12px;color:#6e6e73;display:flex;justify-content:space-between;align-items:center}.tag{padding:3px 10px;border-radius:20px;font-size:11px;font-weight:600}footer{max-width:1400px;margin:60px auto 0;padding:24px;text-align:center;font-size:13px;color:#8e8e93;border-top:1px solid #e5e5ea}.empty{text-align:center;padding:80px;color:#6e6e73}@media(max-width:768px){.grid{grid-template-columns:1fr}.main{padding:16px}.ci{height:160px}.ct{font-size:16px}}.art{max-width:800px;margin:0 auto;padding:40px 24px}.back{display:inline-flex;align-items:center;gap:6px;color:#0071e3;text-decoration:none;font-weight:500;padding-right:16px}.tag-lg{display:inline-block;padding:6px 16px;border-radius:20px;font-size:13px;font-weight:600;margin-bottom:16px}.atitle{font-size:36px;font-weight:750;line-height:1.2;letter-spacing:-.8px;margin-bottom:16px}.ameta{font-size:14px;color:#6e6e73;margin-bottom:32px;padding-bottom:24px;border-bottom:1px solid #e5e5ea}.ai{width:100%;border-radius:16px;margin-bottom:32px;max-height:400px;object-fit:cover}.abody{font-size:17px;line-height:1.75}.abody p{margin-bottom:20px}.link{display:inline-flex;align-items:center;gap:8px;background:#0071e3;color:#fff;padding:14px 28px;border-radius:12px;text-decoration:none;font-weight:600;margin-top:32px}.link:hover{opacity:.9}.abody-p{margin-bottom:20px;white-space:pre-wrap}html.dark-mode body{background:#111318;color:#e5e7eb}html.dark-mode .topbar,html.dark-mode .tabs{background:rgba(17,19,24,.88);border-color:#2a2f3a}html.dark-mode .logo{color:#f3f4f6}html.dark-mode .card{background:#1b1f27;box-shadow:0 2px 12px rgba(0,0,0,.45)}html.dark-mode .cd,html.dark-mode .cf,html.dark-mode .ameta,html.dark-mode footer,html.dark-mode .empty{color:#aab2c0}html.dark-mode .ctrl-btn{background:#1f2430;border-color:#394154;color:#eef2ff}html.dark-mode .tab{color:#9aa3b2}html.dark-mode .tab:hover{color:#eef2ff}html.dark-mode .ci{background:linear-gradient(135deg,#243042,#1a1f2b)}".into()
+    "body{font-family:-apple-system,BlinkMacSystemFont,'SF Pro Display','Segoe UI',sans-serif;background:#f5f5f7;color:#1d1d1f;line-height:1.5;-webkit-font-smoothing:antialiased;transition:background .2s,color .2s}*{margin:0;padding:0;box-sizing:border-box}.topbar{position:sticky;top:0;z-index:100;background:rgba(245,245,247,.85);backdrop-filter:blur(20px);border-bottom:1px solid #e5e5ea}.ti{max-width:1400px;margin:0 auto;padding:0 24px;height:56px;display:flex;align-items:center;justify-content:space-between}.logo{font-size:22px;font-weight:700;color:#1d1d1f;text-decoration:none;letter-spacing:-.5px}.logo i{color:#0071e3;font-style:normal}.ctrl-btn{background:#fff;border:1px solid #e5e5ea;border-radius:10px;padding:8px 12px;font-size:14px;cursor:pointer;color:#1d1d1f}.tabs{background:rgba(245,245,247,.85);backdrop-filter:blur(20px)}.tbi{max-width:1400px;margin:0 auto;padding:0 24px;display:flex;gap:4px;overflow-x:auto;scrollbar-width:none}.tbi::-webkit-scrollbar{display:none}.tab{padding:12px 18px;font-size:14px;font-weight:500;color:#6e6e73;background:none;border:none;white-space:nowrap;cursor:pointer;border-bottom:2px solid transparent;transition:all .2s}.tab:hover{color:#1d1d1f}.tab.active{color:#0071e3;border-bottom-color:#0071e3}.main{max-width:1400px;margin:0 auto;padding:24px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:20px;margin-bottom:32px}.card{background:#fff;border-radius:16px;overflow:hidden;box-shadow:0 2px 12px rgba(0,0,0,.08);transition:all .3s;text-decoration:none;color:inherit;display:flex;flex-direction:column}.card:hover{transform:translateY(-4px);box-shadow:0 8px 30px rgba(0,0,0,.12)}.ci{width:100%;height:190px;object-fit:cover;background:linear-gradient(135deg,#e8f0fe,#f5f5f7)}.ci[hidden]{display:none}.cb{padding:18px;flex:1;display:flex;flex-direction:column}.cs{font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.5px;color:#0071e3;margin-bottom:8px}.ct{font-size:17px;font-weight:650;line-height:1.35;letter-spacing:-.2px;margin-bottom:10px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}.cd{font-size:14px;color:#6e6e73;line-height:1.5;flex:1;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}.cf{padding-top:14px;margin-top:auto;font-size:12px;color:#6e6e73;display:flex;justify-content:space-between;align-items:center}.tag{padding:3px 10px;border-radius:20px;font-size:11px;font-weight:600}footer{max-width:1400px;margin:60px auto 0;padding:24px;text-align:center;font-size:13px;color:#8e8e93;border-top:1px solid #e5e5ea}.empty{text-align:center;padding:80px;color:#6e6e73}@media(max-width:768px){.grid{grid-template-columns:1fr}.main{padding:16px}.ci{height:160px}.ct{font-size:16px}}.art{max-width:800px;margin:0 auto;padding:40px 24px}.back{display:inline-flex;align-items:center;gap:6px;color:#0071e3;text-decoration:none;font-weight:500;padding-right:16px}.tag-lg{display:inline-block;padding:6px 16px;border-radius:20px;font-size:13px;font-weight:600;margin-bottom:16px}.atitle{font-size:36px;font-weight:750;line-height:1.2;letter-spacing:-.8px;margin-bottom:16px}.ameta{font-size:14px;color:#6e6e73;margin-bottom:32px;padding-bottom:24px;border-bottom:1px solid #e5e5ea}.ai{width:100%;border-radius:16px;margin-bottom:32px;max-height:400px;object-fit:cover}.abody{font-size:17px;line-height:1.75}.abody p{margin-bottom:20px}.link{display:inline-flex;align-items:center;gap:8px;background:#0071e3;color:#fff;padding:14px 28px;border-radius:12px;text-decoration:none;font-weight:600;margin-top:32px}.link:hover{opacity:.9}.abody-p{margin-bottom:20px;white-space:pre-wrap}html.dark-mode body{background:#111318;color:#e5e7eb}html.dark-mode .topbar,html.dark-mode .tabs{background:rgba(17,19,24,.88);border-color:#2a2f3a}html.dark-mode .logo{color:#f3f4f6}html.dark-mode .card{background:#1b1f27;box-shadow:0 2px 12px rgba(0,0,0,.45)}html.dark-mode .cd,html.dark-mode .cf,html.dark-mode .ameta,html.dark-mode footer,html.dark-mode .empty{color:#aab2c0}html.dark-mode .ctrl-btn{background:#1f2430;border-color:#394154;color:#eef2ff}html.dark-mode .tab{color:#9aa3b2}html.dark-mode .tab:hover{color:#eef2ff}html.dark-mode .ci{background:linear-gradient(135deg,#243042,#1a1f2b)}".into()
 }
 
 async fn index_handler(
@@ -1406,6 +1454,45 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn thumbnails_support_media_rss_and_cdn_query_strings() {
+        let rss = r#"<rss version="2.0" xmlns:m="http://search.yahoo.com/mrss/">
+            <channel><title>Test</title><link>https://www.nytimes.com</link><description>Test feed</description>
+            <item><m:content url="https://static01.nyt.com/story.jpg?width=400" medium="image" /></item>
+            <item><m:group><m:content url="/clip.mp4" medium="video" />
+                <m:thumbnail url="/thumb.avif" /></m:group></item>
+            <item><m:content url="/clip.mp4" type="video/mp4" /></item>
+            <item><enclosure url="/enclosure.jpg" type="image/jpeg" length="2048" /></item>
+            </channel></rss>"#;
+        let channel = rss::Channel::read_from(rss.as_bytes()).unwrap();
+        let base = Url::parse("https://www.nytimes.com/news/story").unwrap();
+        let urls: Vec<_> = channel
+            .items()
+            .iter()
+            .map(|item| feed_image(item, &base, "m"))
+            .collect();
+        assert_eq!(
+            urls[0].as_deref(),
+            Some("https://static01.nyt.com/story.jpg?width=400")
+        );
+        assert_eq!(
+            urls[1].as_deref(),
+            Some("https://www.nytimes.com/thumb.avif")
+        );
+        assert_eq!(urls[2], None);
+        assert_eq!(
+            urls[3].as_deref(),
+            Some("https://www.nytimes.com/enclosure.jpg")
+        );
+        assert_eq!(
+            extract_image_from_html(
+                r#"<meta property="og:image" content="https://cdn.example.com/story.jpg?w=400">"#
+            )
+            .as_deref(),
+            Some("https://cdn.example.com/story.jpg?w=400"),
+        );
     }
 
     #[test]
