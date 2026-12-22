@@ -103,7 +103,7 @@ impl FeedSnapshot {
     }
 }
 
-#[derive(Clone, Copy, Default, Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum StorySort {
     Latest,
@@ -311,6 +311,13 @@ fn strip_html(s: &str) -> String {
             _ if !in_tag => out.push(c),
             _ => {}
         }
+    }
+    if out.contains('&') {
+        // Feed descriptions can contain HTML entities even after their tags are removed.
+        out = scraper::Html::parse_fragment(&out)
+            .root_element()
+            .text()
+            .collect();
     }
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -1268,6 +1275,79 @@ fn render_settings(query: &PageQuery, settings: &ReaderSettings) -> Html<String>
     ))
 }
 
+fn render_story_card(story: &Story, settings: &ReaderSettings, featured: bool) -> String {
+    let slug = story.slug();
+    let image = match &story.image_url {
+        Some(url) => {
+            let priority = if featured {
+                r#"fetchpriority="high""#
+            } else {
+                r#"loading="lazy""#
+            };
+            format!(
+                r#"<img class="story-photo" src="{}" alt="" {priority}>"#,
+                esc(url)
+            )
+        }
+        None => format!(r#"<img class="story-photo lazy-img" alt="" hidden data-story="{slug}">"#),
+    };
+    let limit = if featured { 320 } else { 200 };
+    let description = story
+        .description
+        .as_deref()
+        .filter(|description| !description.trim().is_empty())
+        .map(|description| {
+            let excerpt: String = description.chars().take(limit).collect();
+            let ellipsis = if excerpt.len() < description.len() {
+                "…"
+            } else {
+                ""
+            };
+            format!(
+                r#"<p class="story-summary">{}{ellipsis}</p>"#,
+                esc(excerpt.trim_end())
+            )
+        })
+        .unwrap_or_default();
+    let date = story
+        .pub_date
+        .map(|date| format!(r#"<div class="story-time">{}</div>"#, time_tag(date)))
+        .unwrap_or_default();
+
+    let (href, attributes, arrow) = if settings.open_unsupported && !supports_inline_reading(story)
+    {
+        (
+            esc(&story.link),
+            format!(
+                r#" target="_blank" rel="noopener" aria-label="{} (opens on the publisher’s site in a new tab)""#,
+                esc(&story.title)
+            ),
+            r#" <span aria-hidden="true">↗</span>"#,
+        )
+    } else {
+        (format!("/article/{slug}"), String::new(), "")
+    };
+    let (class, heading) = if featured {
+        (" featured-story", "h2")
+    } else {
+        ("", "h3")
+    };
+
+    format!(
+        r#"<a class="story-card{class}" href="{href}"{attributes}>
+            {image}
+            <div class="story-copy">
+                <div class="story-kicker"><span class="story-category">{category}</span><span>{source}</span></div>
+                <{heading} class="story-title">{title}{arrow}</{heading}>
+                {description}{date}
+            </div>
+        </a>"#,
+        category = esc(&story.category),
+        source = esc(&story.source_name),
+        title = esc(&story.title),
+    )
+}
+
 fn render_index(
     stories: &[Story],
     cats: &[String],
@@ -1286,32 +1366,33 @@ fn render_index(
         .chain(cats.iter().map(|name| (Some(name.as_str()), name.as_str())))
     {
         let selected = if category == current {
-            " active\" aria-current=\"page"
+            r#" aria-current="page""#
         } else {
             ""
         };
         tabs.push_str(&format!(
-            "<a class=\"tab{selected}\" href=\"{}\">{}</a>",
+            r#"<a class="category-link" href="{}"{selected}>{}</a>"#,
             esc(&feed_url(category, query.sort)),
             esc(label),
         ));
     }
 
-    let sort_links = format!(
-        "<nav class=\"sort-links\" aria-label=\"Sort stories\"><a class=\"tab{}\" href=\"{}\">Ranked</a><a class=\"tab{}\" href=\"{}\">Latest</a></nav>",
-        if matches!(query.sort, StorySort::Ranked) {
-            " active\" aria-current=\"page"
+    let mut sort_links = String::new();
+    for (sort, label) in [(StorySort::Ranked, "Ranked"), (StorySort::Latest, "Latest")] {
+        let selected = if sort == query.sort {
+            r#" aria-current="page""#
         } else {
             ""
-        },
-        esc(&feed_url(current, StorySort::Ranked)),
-        if matches!(query.sort, StorySort::Latest) {
-            " active\" aria-current=\"page"
-        } else {
-            ""
-        },
-        esc(&feed_url(current, StorySort::Latest)),
-    );
+        };
+        sort_links.push_str(&format!(
+            r#"<a class="sort-link" href="{}"{selected}>{label}</a>"#,
+            esc(&feed_url(current, sort)),
+        ));
+    }
+    let heading = current.unwrap_or(match query.sort {
+        StorySort::Ranked => "Top stories",
+        StorySort::Latest => "Latest stories",
+    });
     let refresh_action = format!("/refresh{}", &feed_url(current, query.sort)[1..]);
     let refresh_status = match (refreshing, last_updated) {
         (true, _) => "Refreshing feeds…".to_string(),
@@ -1330,78 +1411,42 @@ fn render_index(
     let mut ranked: Vec<&Story> = stories.iter().collect();
     sort_stories(&mut ranked, query.sort, Utc::now());
 
-    let mut cards = String::new();
-    for s in ranked {
-        let (color, bg) = cat_color(&s.category);
-        let img_placeholder = if let Some(ref url) = s.image_url {
-            format!(
-                "<img class=\"ci\" src=\"{u}\" alt=\"\" loading=\"lazy\">",
-                u = esc(url)
-            )
-        } else {
-            format!(
-                "<img class=\"ci lazy-img\" alt=\"\" hidden data-story=\"{}\">",
-                s.slug()
-            )
-        };
-        let desc = s
-            .description
-            .as_deref()
-            .map(|d| d.chars().take(200).collect::<String>())
-            .unwrap_or_default();
-        let title = s.title.chars().take(140).collect::<String>();
-        let date = s.pub_date.map(time_tag).unwrap_or_default();
-
-        let (href, external) = if settings.open_unsupported && !supports_inline_reading(s) {
-            (
-                esc(&s.link),
-                format!(
-                    r#" target="_blank" rel="noopener" aria-label="{} (opens on the publisher’s site in a new tab)""#,
-                    esc(&s.title)
-                ),
-            )
-        } else {
-            (format!("/article/{}", s.slug()), String::new())
-        };
-        let arrow = if external.is_empty() {
-            ""
-        } else {
-            r#" <span aria-hidden="true">↗</span>"#
-        };
-
-        cards.push_str(&format!(
-            "<a class=\"card\" href=\"{href}\"{external}>{img_placeholder}<div class=\"cb\"><span class=\"cs\">{src}</span><h2 class=\"ct\">{ttl}{arrow}</h2><p class=\"cd\">{desc}</p><div class=\"cf\"><span class=\"tag\" style=\"background:{bg};color:{c};\">{cat}</span><span>{date}</span></div></div></a>",
-            img_placeholder = img_placeholder,
-            src = esc(&s.source_name),
-            ttl = esc(&title),
-            desc = esc(&desc),
-            bg = bg,
-            c = color,
-            cat = esc(&s.category),
-            date = date
-        ));
-    }
-
-    let body_content = if cards.is_empty() {
+    let body_content = if ranked.is_empty() {
         if FEEDS
             .iter()
             .all(|source| !settings.source_enabled(source.name))
         {
             format!(
-                r#"<div class="empty"><h3>All sources are off</h3><p><a href="{}">Choose sources in Settings</a></p></div>"#,
+                r#"<div class="home-empty"><h2>All sources are off</h2><p><a href="{}">Choose sources in Settings</a></p></div>"#,
                 esc(&settings_url(query))
             )
         } else if current.is_some() {
-            "<div class=\"empty\"><h3>No stories in this category</h3></div>".into()
+            r#"<div class="home-empty"><h2>No stories in this category</h2></div>"#.into()
         } else {
-            "<div class=\"empty\"><h3>No stories available</h3></div>".into()
+            r#"<div class="home-empty"><h2>No stories available</h2></div>"#.into()
         }
     } else {
-        format!("<div class=\"grid\">{}</div>", cards)
+        // Keep the newest story first in Latest. Ranked can feature a nearby story with a photo.
+        let featured_index = match query.sort {
+            StorySort::Latest => 0,
+            StorySort::Ranked => ranked
+                .iter()
+                .take(8)
+                .position(|story| story.image_url.is_some())
+                .unwrap_or(0),
+        };
+        let featured = render_story_card(ranked.remove(featured_index), settings, true);
+        let mut content = format!(r#"<section aria-label="Featured story">{featured}</section>"#);
+        if !ranked.is_empty() {
+            content.push_str(r#"<section class="more-stories" aria-labelledby="more-stories"><h2 id="more-stories">More stories</h2><div class="story-grid">"#);
+            for story in ranked {
+                content.push_str(&render_story_card(story, settings, false));
+            }
+            content.push_str("</div></section>");
+        }
+        content
     };
-    let css = make_css()
-        + ".feed-controls{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px}.feed-status{font-size:.875rem}.sort-links{display:flex}"
-        + ".feed-actions{display:flex;gap:8px;align-items:center}.settings-link{text-decoration:none}@media(max-width:520px){.ti{padding:0 12px}.feed-actions{gap:6px}.feed-actions .ctrl-btn{padding:7px 8px}}";
+    let css = make_css() + include_str!("home.css");
     let settings_url = esc(&settings_url(query));
     let page_js = r#"document.addEventListener('DOMContentLoaded', function() {
     if (document.querySelector('[data-refreshing]')) {
@@ -1421,7 +1466,7 @@ fn render_index(
     }
 
     const lazyImages = document.querySelectorAll('.lazy-img');
-    document.querySelectorAll('.ci').forEach(img => {
+    document.querySelectorAll('.story-photo').forEach(img => {
         img.addEventListener('load', () => { img.hidden = false; });
         img.addEventListener('error', () => { img.hidden = true; });
         if (img.hasAttribute('src') && img.complete && !img.naturalWidth) img.hidden = true;
@@ -1447,13 +1492,48 @@ fn render_index(
         });
     }, {rootMargin: '100px'});
 
-    lazyImages.forEach(img => observer.observe(img.closest('.card')));
+    lazyImages.forEach(img => observer.observe(img.closest('.story-card')));
 });
 
 "#;
     Html(format!(
-        r#"<!DOCTYPE html><html lang="en" data-font="{font}"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><title>News</title><style>{css}</style><script>{THEME_SCRIPT}</script><script>{page_js}</script></head><body><nav class="topbar"><div class="ti"><a href="/" class="logo">News<i>.</i></a><div class="feed-actions"><button id="theme-btn" class="ctrl-btn" onclick="toggleTheme()">☾ Dark</button><a class="ctrl-btn settings-link" href="{settings_url}">Settings</a><form method="post" action="{refresh_action}"><button type="submit" class="ctrl-btn"{refresh_disabled}>⟳ Refresh</button></form></div></div></nav><nav class="tabs" aria-label="Categories"><div class="tbi">{tabs}</div></nav><main class="main"><div class="feed-controls">{sort_links}<p class="feed-status" role="status"{refresh_marker}>{refresh_status}</p></div>{body_content}</main><footer>News Aggregator — Stories from around the web.</footer></body></html>"#,
+        r#"<!DOCTYPE html>
+        <html lang="en" data-font="{font}">
+        <head>
+            <meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width,initial-scale=1.0">
+            <title>News</title>
+            <style>{css}</style>
+            <script>{THEME_SCRIPT}</script><script>{page_js}</script>
+        </head>
+        <body class="news-home">
+            <header class="topbar">
+                <div class="ti home-width">
+                    <a href="/" class="logo">News<i>.</i></a>
+                    <div class="feed-actions">
+                        <button id="theme-btn" class="ctrl-btn" onclick="toggleTheme()">☾ Dark</button>
+                        <a class="ctrl-btn" href="{settings_url}">Settings</a>
+                        <form method="post" action="{refresh_action}">
+                            <button type="submit" class="ctrl-btn"{refresh_disabled}>⟳ Refresh</button>
+                        </form>
+                    </div>
+                </div>
+            </header>
+            <nav class="home-categories" aria-label="Categories"><div class="category-track home-width">{tabs}</div></nav>
+            <main class="home-content home-width">
+                <div class="feed-heading">
+                    <div>
+                        <h1>{heading}</h1>
+                        <p class="feed-status" role="status"{refresh_marker}>{refresh_status}</p>
+                    </div>
+                    <nav class="sort-links" aria-label="Sort stories">{sort_links}</nav>
+                </div>
+                {body_content}
+            </main>
+        </body>
+        </html>"#,
         font = settings.font.id,
+        heading = esc(heading),
         refresh_action = esc(&refresh_action),
         refresh_disabled = if refreshing { " disabled" } else { "" },
         refresh_marker = if refreshing { " data-refreshing" } else { "" },
@@ -1560,7 +1640,7 @@ fn render_article(s: &Story, font: &ReaderFont) -> String {
 }
 
 fn make_css() -> String {
-    let mut css: String = "body{font-family:var(--reader-font,sans-serif);background:#f5f5f7;color:#1d1d1f;line-height:1.5;-webkit-font-smoothing:antialiased;transition:background .2s,color .2s}*{margin:0;padding:0;box-sizing:border-box}.topbar{position:sticky;top:0;z-index:100;background:rgba(245,245,247,.85);backdrop-filter:blur(20px);border-bottom:1px solid #e5e5ea}.ti{max-width:1400px;margin:0 auto;padding:0 24px;height:56px;display:flex;align-items:center;justify-content:space-between}.logo{font-size:22px;font-weight:700;color:#1d1d1f;text-decoration:none;letter-spacing:-.5px}.logo i{color:#0071e3;font-style:normal}.ctrl-btn{font-family:inherit;background:#fff;border:1px solid #e5e5ea;border-radius:10px;padding:8px 12px;font-size:14px;cursor:pointer;color:#1d1d1f}.tabs{background:rgba(245,245,247,.85);backdrop-filter:blur(20px)}.tbi{max-width:1400px;margin:0 auto;padding:0 24px;display:flex;gap:4px;overflow-x:auto;scrollbar-width:none}.tbi::-webkit-scrollbar{display:none}.tab{padding:12px 18px;font-size:14px;font-weight:500;color:#6e6e73;background:none;border:none;white-space:nowrap;cursor:pointer;border-bottom:2px solid transparent;transition:all .2s}.tab:hover{color:#1d1d1f}.tab.active{color:#0071e3;border-bottom-color:#0071e3}.main{max-width:1400px;margin:0 auto;padding:24px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:20px;margin-bottom:32px}.card{background:#fff;border-radius:16px;overflow:hidden;box-shadow:0 2px 12px rgba(0,0,0,.08);transition:all .3s;text-decoration:none;color:inherit;display:flex;flex-direction:column}.card:hover{transform:translateY(-4px);box-shadow:0 8px 30px rgba(0,0,0,.12)}.ci{width:100%;height:190px;object-fit:cover;background:linear-gradient(135deg,#e8f0fe,#f5f5f7)}.ci[hidden]{display:none}.cb{padding:18px;flex:1;display:flex;flex-direction:column}.cs{font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.5px;color:#0071e3;margin-bottom:8px}.ct{font-size:17px;font-weight:650;line-height:1.35;letter-spacing:-.2px;margin-bottom:10px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}.cd{font-size:14px;color:#6e6e73;line-height:1.5;flex:1;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}.cf{padding-top:14px;margin-top:auto;font-size:12px;color:#6e6e73;display:flex;justify-content:space-between;align-items:center}.tag{padding:3px 10px;border-radius:20px;font-size:11px;font-weight:600}footer{max-width:1400px;margin:60px auto 0;padding:24px;text-align:center;font-size:13px;color:#8e8e93;border-top:1px solid #e5e5ea}.empty{text-align:center;padding:80px;color:#6e6e73}@media(max-width:768px){.grid{grid-template-columns:1fr}.main{padding:16px}.ci{height:160px}.ct{font-size:16px}}.art{max-width:800px;margin:0 auto;padding:40px 24px}.back{display:inline-flex;align-items:center;gap:6px;color:#0071e3;text-decoration:none;font-weight:500;padding-right:16px}.tag-lg{display:inline-block;padding:6px 16px;border-radius:20px;font-size:13px;font-weight:600;margin-bottom:16px}.atitle{font-size:36px;font-weight:750;line-height:1.2;letter-spacing:-.8px;margin-bottom:16px}.ameta{font-size:14px;color:#6e6e73;margin-bottom:32px;padding-bottom:24px;border-bottom:1px solid #e5e5ea}.ai{width:100%;border-radius:16px;margin-bottom:32px;max-height:400px;object-fit:cover}.abody{font-size:17px;line-height:1.75}.abody p{margin-bottom:20px}.link{display:inline-flex;align-items:center;gap:8px;background:#0071e3;color:#fff;padding:14px 28px;border-radius:12px;text-decoration:none;font-weight:600;margin-top:32px}.link:hover{opacity:.9}.abody-p{margin-bottom:20px;white-space:pre-wrap}html.dark-mode body{background:#111318;color:#e5e7eb}html.dark-mode .topbar,html.dark-mode .tabs{background:rgba(17,19,24,.88);border-color:#2a2f3a}html.dark-mode .logo{color:#f3f4f6}html.dark-mode .card{background:#1b1f27;box-shadow:0 2px 12px rgba(0,0,0,.45)}html.dark-mode .cd,html.dark-mode .cf,html.dark-mode .ameta,html.dark-mode footer,html.dark-mode .empty{color:#aab2c0}html.dark-mode .ctrl-btn{background:#1f2430;border-color:#394154;color:#eef2ff}html.dark-mode .tab{color:#9aa3b2}html.dark-mode .tab:hover{color:#eef2ff}html.dark-mode .ci{background:linear-gradient(135deg,#243042,#1a1f2b)}".into();
+    let mut css: String = "body{font-family:var(--reader-font,sans-serif);background:#f5f5f7;color:#1d1d1f;line-height:1.5;-webkit-font-smoothing:antialiased;transition:background .2s,color .2s}*{margin:0;padding:0;box-sizing:border-box}.topbar{position:sticky;top:0;z-index:100;background:rgba(245,245,247,.85);backdrop-filter:blur(20px);border-bottom:1px solid #e5e5ea}.ti{max-width:1400px;margin:0 auto;padding:0 24px;height:56px;display:flex;align-items:center;justify-content:space-between}.logo{font-size:22px;font-weight:700;color:#1d1d1f;text-decoration:none;letter-spacing:-.5px}.logo i{color:#0071e3;font-style:normal}.ctrl-btn{font-family:inherit;background:#fff;border:1px solid #e5e5ea;border-radius:10px;padding:8px 12px;font-size:14px;cursor:pointer;color:#1d1d1f}.main{max-width:1400px;margin:0 auto;padding:24px}@media(max-width:768px){.main{padding:16px}}.art{max-width:800px;margin:0 auto;padding:40px 24px}.back{display:inline-flex;align-items:center;gap:6px;color:#0071e3;text-decoration:none;font-weight:500;padding-right:16px}.tag-lg{display:inline-block;padding:6px 16px;border-radius:20px;font-size:13px;font-weight:600;margin-bottom:16px}.atitle{font-size:36px;font-weight:750;line-height:1.2;letter-spacing:-.8px;margin-bottom:16px}.ameta{font-size:14px;color:#6e6e73;margin-bottom:32px;padding-bottom:24px;border-bottom:1px solid #e5e5ea}.ai{width:100%;border-radius:16px;margin-bottom:32px;max-height:400px;object-fit:cover}.abody{font-size:17px;line-height:1.75}.abody p{margin-bottom:20px}.link{display:inline-flex;align-items:center;gap:8px;background:#0071e3;color:#fff;padding:14px 28px;border-radius:12px;text-decoration:none;font-weight:600;margin-top:32px}.link:hover{opacity:.9}.abody-p{margin-bottom:20px;white-space:pre-wrap}html.dark-mode body{background:#111318;color:#e5e7eb}html.dark-mode .topbar{background:rgba(17,19,24,.88);border-color:#2a2f3a}html.dark-mode .logo{color:#f3f4f6}html.dark-mode .ameta{color:#aab2c0}html.dark-mode .ctrl-btn{background:#1f2430;border-color:#394154;color:#eef2ff}".into();
     for font in READER_FONTS {
         css.push_str(&format!(
             "html[data-font='{}']{{--reader-font:{}}}",
@@ -2265,6 +2345,49 @@ mod tests {
                     assert!(html.contains(&format!(r#"value="{expected}" selected"#)));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn homepage_features_one_story_without_reordering_latest() {
+        assert_eq!(
+            strip_html("<p>Today&apos;s news &amp; analysis.</p>"),
+            "Today's news & analysis."
+        );
+        let now = Utc::now();
+        let mut newest = story("Newest headline", "https://www.bbc.com/newest", "");
+        newest.pub_date = Some(now - chrono::Duration::minutes(20));
+        let mut illustrated = story(
+            "Illustrated headline",
+            "https://www.bbc.com/illustrated",
+            "",
+        );
+        illustrated.pub_date = Some(now - chrono::Duration::hours(3));
+        illustrated.image_url = Some("https://www.bbc.com/photo.jpg".to_owned());
+        let stories = [illustrated, newest];
+        let settings = ReaderSettings::from_headers(&HeaderMap::new());
+        let featured_title = scraper::Selector::parse(".featured-story .story-title").unwrap();
+        let grid_titles = scraper::Selector::parse(".story-grid .story-title").unwrap();
+        for (sort, featured, remaining) in [
+            (StorySort::Ranked, "Illustrated headline", "Newest headline"),
+            (StorySort::Latest, "Newest headline", "Illustrated headline"),
+        ] {
+            let query = PageQuery {
+                category: None,
+                sort,
+            };
+            let Html(html) = render_index(&stories, &[], &query, Some(now), 0, false, &settings);
+            let document = scraper::Html::parse_document(&html);
+            let featured_titles: Vec<_> = document
+                .select(&featured_title)
+                .map(|title| title.text().collect::<String>())
+                .collect();
+            let remaining_titles: Vec<_> = document
+                .select(&grid_titles)
+                .map(|title| title.text().collect::<String>())
+                .collect();
+            assert_eq!(featured_titles, [featured]);
+            assert_eq!(remaining_titles, [remaining]);
         }
     }
 
