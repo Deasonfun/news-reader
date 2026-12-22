@@ -30,10 +30,17 @@ struct Story {
     description: Option<String>,
     content: Option<String>,
     image_url: Option<String>,
+    article_image: Option<ArticleImage>,
     source_name: String,
     category: String,
     pub_date: Option<DateTime<Utc>>,
     fetched_body: Option<String>,
+}
+
+#[derive(Clone, Serialize, PartialEq, Eq, Debug)]
+struct ArticleImage {
+    url: String,
+    alt: String,
 }
 
 impl Story {
@@ -87,6 +94,7 @@ impl FeedSnapshot {
                 for story in &mut stories {
                     if let Some(old) = previous.iter().find(|old| old.link == story.link) {
                         story.fetched_body.clone_from(&old.fetched_body);
+                        story.article_image.clone_from(&old.article_image);
                         if story.image_url.is_none() {
                             story.image_url.clone_from(&old.image_url);
                         }
@@ -423,7 +431,10 @@ impl ArticleUnavailable {
     }
 }
 
-async fn fetch_article_html(client: &Client, link: &str) -> Result<String, ArticleUnavailable> {
+async fn fetch_article_html(
+    client: &Client,
+    link: &str,
+) -> Result<(Url, String), ArticleUnavailable> {
     let url = web_url(link)
         .filter(is_publisher_url)
         .ok_or(ArticleUnavailable::Unsupported)?;
@@ -437,10 +448,85 @@ async fn fetch_article_html(client: &Client, link: &str) -> Result<String, Artic
     if !response.status().is_success() {
         return Err(ArticleUnavailable::PublisherStatus(response.status()));
     }
-    response
+    let url = response.url().clone();
+    let html = response
         .text()
         .await
-        .map_err(|_| ArticleUnavailable::Temporary)
+        .map_err(|_| ArticleUnavailable::Temporary)?;
+    Ok((url, html))
+}
+
+fn extract_article_image(
+    doc: &scraper::Html,
+    base: &Url,
+    thumbnail: Option<&str>,
+) -> Option<ArticleImage> {
+    let resolve = |value: &str| {
+        let url = base.join(value).ok()?;
+        web_url(url.as_str())
+    };
+
+    if let Some(thumbnail) = thumbnail.and_then(web_url) {
+        let selector = scraper::Selector::parse("img[srcset]").unwrap();
+        for image in doc.select(&selector) {
+            // Prefer a responsive source for the same photo the feed selected.
+            let candidates: Vec<_> = image
+                .value()
+                .attr("srcset")
+                .unwrap_or_default()
+                .split(',')
+                .filter_map(|entry| {
+                    let (url, width) = entry.trim().rsplit_once(char::is_whitespace)?;
+                    Some((
+                        resolve(url.trim())?,
+                        width.strip_suffix('w')?.parse::<u32>().ok()?,
+                    ))
+                })
+                .collect();
+            if candidates.iter().any(|(url, _)| *url == thumbnail)
+                && let Some((url, _)) = candidates.into_iter().max_by_key(|(_, width)| *width)
+            {
+                return Some(ArticleImage {
+                    url: url.to_string(),
+                    alt: image.value().attr("alt").unwrap_or_default().to_owned(),
+                });
+            }
+        }
+    }
+
+    let meta = scraper::Selector::parse("meta[content]").unwrap();
+    let metadata: HashMap<_, _> = doc
+        .select(&meta)
+        .filter_map(|element| {
+            let attrs = element.value();
+            Some((
+                attrs.attr("property").or_else(|| attrs.attr("name"))?,
+                attrs.attr("content")?,
+            ))
+        })
+        .collect();
+    for (name, alt_name) in [
+        ("og:image:secure_url", "og:image:alt"),
+        ("og:image", "og:image:alt"),
+        ("twitter:image", "twitter:image:alt"),
+        ("twitter:image:src", "twitter:image:alt"),
+    ] {
+        if let Some(url) = metadata
+            .get(name)
+            .filter(|url| !url.trim().is_empty())
+            .and_then(|url| resolve(url))
+        {
+            return Some(ArticleImage {
+                url: url.to_string(),
+                alt: metadata
+                    .get(alt_name)
+                    .copied()
+                    .unwrap_or_default()
+                    .to_owned(),
+            });
+        }
+    }
+    None
 }
 
 fn extract_image_from_html(html: &str) -> Option<String> {
@@ -620,8 +706,7 @@ fn is_valid_image_url(value: &str) -> bool {
             .any(|part| path.contains(part))
 }
 
-fn extract_article_body(html: &str) -> Option<String> {
-    let doc = scraper::Html::parse_document(html);
+fn extract_article_body(doc: &scraper::Html) -> Option<String> {
     let restricted =
         scraper::Selector::parse("meta[itemprop='isAccessibleForFree'][content='false']").unwrap();
     if doc.select(&restricted).next().is_some() {
@@ -890,22 +975,6 @@ fn categorize(s: &Story) -> String {
     "General".into()
 }
 
-fn cat_color(cat: &str) -> (&'static str, &'static str) {
-    match cat {
-        "Gaming" => ("#9b59b6", "#f4ecf7"),
-        "Health" => ("#e74c3c", "#fde8e6"),
-        "Environment" => ("#27ae60", "#eafaf1"),
-        "World" => ("#2980b9", "#ebf5fb"),
-        "Technology" => ("#0071e3", "#e8f0fe"),
-        "Business" => ("#34c759", "#d3f9db"),
-        "Science" => ("#af52de", "#f3e8ff"),
-        "Sports" => ("#ff9500", "#fff3e0"),
-        "Entertainment" => ("#ff3b30", "#ffebe9"),
-        "Politics" => ("#5856d6", "#eae6ff"),
-        _ => ("#8e8e93", "#f2f2f7"),
-    }
-}
-
 fn feed_image(item: &rss::Item, base: &Url, media_prefix: &str) -> Option<String> {
     let resolve = |value: &str| base.join(value).ok().and_then(|url| web_url(url.as_str()));
     if let Some(image) = item
@@ -996,6 +1065,7 @@ async fn fetch_feed(client: &Client, def: &FeedDef) -> Option<Vec<Story>> {
                     description: item.description().map(strip_html),
                     content: item.content().map(strip_html),
                     image_url,
+                    article_image: None,
                     source_name: def.name.to_string(),
                     category: String::new(),
                     pub_date: item.pub_date().and_then(parse_publication_date),
@@ -1275,6 +1345,24 @@ fn render_settings(query: &PageQuery, settings: &ReaderSettings) -> Html<String>
     ))
 }
 
+const NEWS_CSS: &str = include_str!("news.css");
+
+fn render_masthead(settings_url: &str, extra_actions: &str) -> String {
+    format!(
+        r#"<header class="topbar">
+            <div class="ti news-width">
+                <a href="/" class="logo">News<i>.</i></a>
+                <div class="masthead-actions">
+                    <button id="theme-btn" class="ctrl-btn" onclick="toggleTheme()">☾ Dark</button>
+                    <a class="ctrl-btn" href="{settings_url}">Settings</a>
+                    {extra_actions}
+                </div>
+            </div>
+        </header>"#,
+        settings_url = esc(settings_url),
+    )
+}
+
 fn render_story_card(story: &Story, settings: &ReaderSettings, featured: bool) -> String {
     let slug = story.slug();
     let image = match &story.image_url {
@@ -1446,8 +1534,13 @@ fn render_index(
         }
         content
     };
-    let css = make_css() + include_str!("home.css");
-    let settings_url = esc(&settings_url(query));
+    let css = make_css() + NEWS_CSS + include_str!("home.css");
+    let refresh_control = format!(
+        r#"<form method="post" action="{}"><button type="submit" class="ctrl-btn"{}>⟳ Refresh</button></form>"#,
+        esc(&refresh_action),
+        if refreshing { " disabled" } else { "" },
+    );
+    let masthead = render_masthead(&settings_url(query), &refresh_control);
     let page_js = r#"document.addEventListener('DOMContentLoaded', function() {
     if (document.querySelector('[data-refreshing]')) {
         async function checkRefresh() {
@@ -1506,21 +1599,10 @@ fn render_index(
             <style>{css}</style>
             <script>{THEME_SCRIPT}</script><script>{page_js}</script>
         </head>
-        <body class="news-home">
-            <header class="topbar">
-                <div class="ti home-width">
-                    <a href="/" class="logo">News<i>.</i></a>
-                    <div class="feed-actions">
-                        <button id="theme-btn" class="ctrl-btn" onclick="toggleTheme()">☾ Dark</button>
-                        <a class="ctrl-btn" href="{settings_url}">Settings</a>
-                        <form method="post" action="{refresh_action}">
-                            <button type="submit" class="ctrl-btn"{refresh_disabled}>⟳ Refresh</button>
-                        </form>
-                    </div>
-                </div>
-            </header>
-            <nav class="home-categories" aria-label="Categories"><div class="category-track home-width">{tabs}</div></nav>
-            <main class="home-content home-width">
+        <body class="news-page news-home">
+            {masthead}
+            <nav class="home-categories" aria-label="Categories"><div class="category-track news-width">{tabs}</div></nav>
+            <main class="home-content news-width">
                 <div class="feed-heading">
                     <div>
                         <h1>{heading}</h1>
@@ -1534,8 +1616,6 @@ fn render_index(
         </html>"#,
         font = settings.font.id,
         heading = esc(heading),
-        refresh_action = esc(&refresh_action),
-        refresh_disabled = if refreshing { " disabled" } else { "" },
         refresh_marker = if refreshing { " data-refreshing" } else { "" },
     ))
 }
@@ -1566,13 +1646,27 @@ fn article_fallback(s: &Story, error: &ArticleUnavailable) -> String {
     )
 }
 
+fn article_image_hint(image: Option<&ArticleImage>) -> String {
+    image
+        .map(|image| {
+            format!(
+                r#"<template data-lead-image="{}" data-image-alt="{}"></template>"#,
+                esc(&image.url),
+                esc(&image.alt),
+            )
+        })
+        .unwrap_or_default()
+}
+
 fn render_article(s: &Story, font: &ReaderFont) -> String {
-    let (color, _) = cat_color(&s.category);
-    let img = if let Some(ref url) = s.image_url {
-        format!("<img class=\"ai\" src=\"{u}\" alt=\"\">", u = esc(url))
-    } else {
-        String::new()
+    let image = match &s.image_url {
+        Some(url) => format!(
+            r#"<img class="article-image" src="{}" alt="" fetchpriority="high">"#,
+            esc(url),
+        ),
+        None => r#"<img class="article-image" alt="" hidden>"#.to_owned(),
     };
+    let image_hint = article_image_hint(s.article_image.as_ref());
 
     let can_fetch = supports_inline_reading(s);
     let body_html = if let Some(body) = &s.fetched_body {
@@ -1589,6 +1683,35 @@ fn render_article(s: &Story, font: &ReaderFont) -> String {
     };
 
     let page_js = r#"document.addEventListener('DOMContentLoaded', () => {
+    let image = document.querySelector('.article-image');
+    image.addEventListener('error', () => { image.hidden = true; }, {once: true});
+    if (image.hasAttribute('src') && image.complete && !image.naturalWidth) image.hidden = true;
+
+    async function showLeadImage(hint) {
+        if (!hint) return;
+        const url = hint.dataset.leadImage;
+        const alt = hint.dataset.imageAlt;
+        if (image.src === url) {
+            image.alt = alt;
+            return;
+        }
+
+        const candidate = new Image();
+        candidate.className = image.className;
+        candidate.alt = alt;
+        candidate.src = url;
+        const current = image;
+        await Promise.all([
+            candidate.decode().catch(() => {}),
+            current.hasAttribute('src') ? current.decode().catch(() => {}) : Promise.resolve(),
+        ]);
+        if (candidate.naturalWidth > image.naturalWidth) {
+            image.replaceWith(candidate);
+            image = candidate;
+        }
+    }
+    showLeadImage(document.querySelector('[data-lead-image]'));
+
     const body = document.querySelector('[data-article-url]');
     if (!body) return;
     const notice = document.createElement('p');
@@ -1610,6 +1733,7 @@ fn render_article(s: &Story, font: &ReaderFont) -> String {
             const result = await fetch(body.dataset.articleUrl);
             if (!result.ok) throw new Error('Article request failed');
             body.innerHTML = await result.text();
+            showLeadImage(body.querySelector('[data-lead-image]'));
         } catch (error) {
             notice.textContent = 'The reader couldn’t load the full article. You can try again or open the original.';
             body.append(retry);
@@ -1623,24 +1747,47 @@ fn render_article(s: &Story, font: &ReaderFont) -> String {
 });"#;
 
     format!(
-        "<!DOCTYPE html><html lang=\"en\" data-font=\"{font}\"><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0\"><title>{t}</title><style>{css}</style><script>{THEME_SCRIPT}</script><script>{page_js}</script></head><body><nav class=\"topbar\"><div class=\"ti\"><div style=\"display:flex;gap:10px;align-items:center;\"><a href=\"/\" class=\"back\">&#8592;</a><a href=\"/\" class=\"logo\">News.</a></div><button id=\"theme-btn\" class=\"ctrl-btn\" onclick=\"toggleTheme()\">☾ Dark</button></div></nav><div class=\"art\"><span class=\"tag-lg\" style=\"background:{col}30;color:{c};\">{cat}</span><h1 class=\"atitle\">{ttl}</h1><div class=\"ameta\"><strong>{src}</strong> &#x2022; {date}</div>{img}<a href=\"{link}\" class=\"link\" target=\"_blank\" rel=\"noopener\">Read on {src} &#8599;</a><div id=\"article-body\" class=\"abody\"{auto_fetch}>{body_html}</div></div></body></html>",
-        t = esc(&s.title),
+        r#"<!DOCTYPE html>
+        <html lang="en" data-font="{font}">
+        <head>
+            <meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width,initial-scale=1.0">
+            <title>{title} · News</title>
+            <style>{css}</style>
+            <script>{THEME_SCRIPT}</script><script>{page_js}</script>
+        </head>
+        <body class="news-page">
+            {masthead}
+            <main class="news-width article-shell">
+                <article>
+                    <header class="article-header">
+                        <a class="article-back" href="/"><span aria-hidden="true">←</span> Back to feed</a>
+                        <p class="article-category">{category}</p>
+                        <h1 class="atitle">{title}</h1>
+                        <div class="article-meta">
+                            <div class="article-byline"><strong>{source}</strong>{date}</div>
+                            <a class="publisher-link" href="{link}" target="_blank" rel="noopener">Read on {source} <span aria-hidden="true">↗</span></a>
+                        </div>
+                    </header>
+                    {image}{image_hint}
+                    <section id="article-body" class="article-body" aria-label="Article text"{auto_fetch}>{body_html}</section>
+                </article>
+            </main>
+        </body>
+        </html>"#,
+        title = esc(&s.title),
         font = font.id,
-        css = make_css(),
-        col = color,
-        c = color,
-        cat = esc(&s.category),
-        ttl = esc(&s.title.chars().take(200).collect::<String>()),
-        src = esc(&s.source_name),
+        css = make_css() + NEWS_CSS + include_str!("article.css"),
+        masthead = render_masthead("/settings", ""),
+        category = esc(&s.category),
+        source = esc(&s.source_name),
         date = s.pub_date.map(time_tag).unwrap_or_default(),
         link = esc(&s.link),
-        auto_fetch = auto_fetch,
-        body_html = body_html
     )
 }
 
 fn make_css() -> String {
-    let mut css: String = "body{font-family:var(--reader-font,sans-serif);background:#f5f5f7;color:#1d1d1f;line-height:1.5;-webkit-font-smoothing:antialiased;transition:background .2s,color .2s}*{margin:0;padding:0;box-sizing:border-box}.topbar{position:sticky;top:0;z-index:100;background:rgba(245,245,247,.85);backdrop-filter:blur(20px);border-bottom:1px solid #e5e5ea}.ti{max-width:1400px;margin:0 auto;padding:0 24px;height:56px;display:flex;align-items:center;justify-content:space-between}.logo{font-size:22px;font-weight:700;color:#1d1d1f;text-decoration:none;letter-spacing:-.5px}.logo i{color:#0071e3;font-style:normal}.ctrl-btn{font-family:inherit;background:#fff;border:1px solid #e5e5ea;border-radius:10px;padding:8px 12px;font-size:14px;cursor:pointer;color:#1d1d1f}.main{max-width:1400px;margin:0 auto;padding:24px}@media(max-width:768px){.main{padding:16px}}.art{max-width:800px;margin:0 auto;padding:40px 24px}.back{display:inline-flex;align-items:center;gap:6px;color:#0071e3;text-decoration:none;font-weight:500;padding-right:16px}.tag-lg{display:inline-block;padding:6px 16px;border-radius:20px;font-size:13px;font-weight:600;margin-bottom:16px}.atitle{font-size:36px;font-weight:750;line-height:1.2;letter-spacing:-.8px;margin-bottom:16px}.ameta{font-size:14px;color:#6e6e73;margin-bottom:32px;padding-bottom:24px;border-bottom:1px solid #e5e5ea}.ai{width:100%;border-radius:16px;margin-bottom:32px;max-height:400px;object-fit:cover}.abody{font-size:17px;line-height:1.75}.abody p{margin-bottom:20px}.link{display:inline-flex;align-items:center;gap:8px;background:#0071e3;color:#fff;padding:14px 28px;border-radius:12px;text-decoration:none;font-weight:600;margin-top:32px}.link:hover{opacity:.9}.abody-p{margin-bottom:20px;white-space:pre-wrap}html.dark-mode body{background:#111318;color:#e5e7eb}html.dark-mode .topbar{background:rgba(17,19,24,.88);border-color:#2a2f3a}html.dark-mode .logo{color:#f3f4f6}html.dark-mode .ameta{color:#aab2c0}html.dark-mode .ctrl-btn{background:#1f2430;border-color:#394154;color:#eef2ff}".into();
+    let mut css: String = "body{font-family:var(--reader-font,sans-serif);background:#f5f5f7;color:#1d1d1f;line-height:1.5;-webkit-font-smoothing:antialiased;transition:background .2s,color .2s}*{margin:0;padding:0;box-sizing:border-box}.topbar{position:sticky;top:0;z-index:100;background:rgba(245,245,247,.85);backdrop-filter:blur(20px);border-bottom:1px solid #e5e5ea}.ti{max-width:1400px;margin:0 auto;padding:0 24px;height:56px;display:flex;align-items:center;justify-content:space-between}.logo{font-size:22px;font-weight:700;color:#1d1d1f;text-decoration:none;letter-spacing:-.5px}.logo i{color:#0071e3;font-style:normal}.ctrl-btn{font-family:inherit;background:#fff;border:1px solid #e5e5ea;border-radius:10px;padding:8px 12px;font-size:14px;cursor:pointer;color:#1d1d1f}.main{max-width:1400px;margin:0 auto;padding:24px}@media(max-width:768px){.main{padding:16px}}.back{display:inline-flex;align-items:center;gap:6px;color:#0071e3;text-decoration:none;font-weight:500;padding-right:16px}html.dark-mode body{background:#111318;color:#e5e7eb}html.dark-mode .topbar{background:rgba(17,19,24,.88);border-color:#2a2f3a}html.dark-mode .logo{color:#f3f4f6}html.dark-mode .ctrl-btn{background:#1f2430;border-color:#394154;color:#eef2ff}".into();
     for font in READER_FONTS {
         css.push_str(&format!(
             "html[data-font='{}']{{--reader-font:{}}}",
@@ -1800,7 +1947,7 @@ async fn article_image_handler(
         return Ok(axum::Json(serde_json::json!({ "url": image })));
     }
 
-    let html = fetch_article_html(&state.article_client, &story.link)
+    let (_, html) = fetch_article_html(&state.article_client, &story.link)
         .await
         .map_err(|_| StatusCode::NOT_FOUND)?;
     let image = extract_image_from_html(&html).ok_or(StatusCode::NOT_FOUND)?;
@@ -1829,30 +1976,47 @@ async fn fetch_article_handler(
             &ArticleUnavailable::Unsupported,
         )));
     }
-    if let Some(body) = story.fetched_body {
-        return Ok(Html(body));
+    if let Some(body) = &story.fetched_body {
+        return Ok(Html(format!(
+            "{}{body}",
+            article_image_hint(story.article_image.as_ref())
+        )));
     }
 
-    let body = match fetch_article_html(&state.article_client, &story.link)
-        .await
-        .and_then(|html| extract_article_body(&html).ok_or(ArticleUnavailable::NoText))
-    {
-        Ok(body) => body,
-        Err(error) => {
-            info!(
-                source = story.source_name,
-                story_id = id,
-                ?error,
-                "Article text unavailable"
-            );
-            return Ok(Html(article_fallback(&story, &error)));
+    let (body, image) = match fetch_article_html(&state.article_client, &story.link).await {
+        Ok((url, html)) => {
+            let doc = scraper::Html::parse_document(&html);
+            (
+                extract_article_body(&doc).ok_or(ArticleUnavailable::NoText),
+                extract_article_image(&doc, &url, story.image_url.as_deref()),
+            )
         }
+        Err(error) => (Err(error), None),
     };
-    let mut feed = state.feed.lock().unwrap();
-    for item in feed.stories_mut().filter(|item| item.link == story.link) {
-        item.fetched_body.get_or_insert_with(|| body.clone());
+    if body.is_ok() || image.is_some() {
+        let mut feed = state.feed.lock().unwrap();
+        for item in feed.stories_mut().filter(|item| item.link == story.link) {
+            if let Ok(body) = &body {
+                item.fetched_body.get_or_insert_with(|| body.clone());
+            }
+            if let Some(image) = &image {
+                item.article_image.get_or_insert_with(|| image.clone());
+            }
+        }
     }
-    Ok(Html(body))
+    let body = body.unwrap_or_else(|error| {
+        info!(
+            source = story.source_name,
+            story_id = id,
+            ?error,
+            "Article text unavailable"
+        );
+        article_fallback(&story, &error)
+    });
+    Ok(Html(format!(
+        "{}{body}",
+        article_image_hint(image.as_ref())
+    )))
 }
 
 fn router(state: AppState) -> Router {
@@ -1920,6 +2084,7 @@ mod tests {
             description: Some("A useful summary.".to_owned()),
             content: None,
             image_url: None,
+            article_image: None,
             source_name: "BBC News".to_owned(),
             category: "World".to_owned(),
             pub_date: parse_publication_date(date),
@@ -1974,7 +2139,7 @@ mod tests {
                 <div hidden><p>Hidden content.</p></div><p>Second paragraph.</p>
             </section>
             </article>"#;
-        let text = extract_article_body(html).unwrap();
+        let text = extract_article_body(&scraper::Html::parse_document(html)).unwrap();
         assert_eq!(
             text,
             format!(
@@ -1984,8 +2149,44 @@ mod tests {
             )
         );
         let restricted = format!(r#"<meta itemprop="isAccessibleForFree" content="false">{html}"#);
-        assert!(extract_article_body(&restricted).is_none());
-        assert!(extract_article_body("<body><p>Site-wide notice.</p></body>").is_none());
+        assert!(extract_article_body(&scraper::Html::parse_document(&restricted)).is_none());
+        assert!(
+            extract_article_body(&scraper::Html::parse_document(
+                "<body><p>Site-wide notice.</p></body>"
+            ))
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn article_uses_the_largest_publisher_variant_of_the_feed_photo() {
+        let html = r#"
+            <meta property="og:image" content="https://cdn.example.com/social.jpg">
+            <img src="https://cdn.example.com/unrelated.jpg" srcset="/unrelated.jpg 2400w">
+            <img src="https://cdn.example.com/lead-976.jpg"
+                 srcset="/lead-240.jpg 240w, /lead-976.jpg 976w, /lead-480.jpg 480w"
+                 alt="Publisher’s lead photo">
+        "#;
+        let doc = scraper::Html::parse_document(html);
+        let url = Url::parse("https://cdn.example.com/story").unwrap();
+        let image = extract_article_image(&doc, &url, Some("https://cdn.example.com/lead-240.jpg"))
+            .unwrap();
+        assert_eq!(image.url, "https://cdn.example.com/lead-976.jpg");
+        assert_eq!(image.alt, "Publisher’s lead photo");
+        assert_eq!(
+            extract_article_image(&doc, &url, None).unwrap().url,
+            "https://cdn.example.com/social.jpg",
+        );
+        assert!(
+            extract_article_image(
+                &scraper::Html::parse_document(
+                    r#"<meta property="og:image" content="javascript:alert(1)">"#
+                ),
+                &url,
+                None,
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -2033,6 +2234,10 @@ mod tests {
         let mut old = story("Older BBC story", "https://bbc.com/one", "");
         old.fetched_body = Some(p_tag("Cached body"));
         old.image_url = Some("https://bbc.com/image.jpg".to_string());
+        old.article_image = Some(ArticleImage {
+            url: "https://bbc.com/lead.jpg".to_string(),
+            alt: "Lead photo".to_string(),
+        });
         let npr = story("NPR story", "https://npr.org/two", "");
         feed.apply_refresh(vec![
             ("BBC News", Some(vec![old.clone()])),
@@ -2045,6 +2250,7 @@ mod tests {
         assert_eq!(updated.title, "Updated headline");
         assert_eq!(updated.fetched_body, old.fetched_body);
         assert_eq!(updated.image_url, old.image_url);
+        assert_eq!(updated.article_image, old.article_image);
         assert!(feed.stories().any(|s| s.title == "NPR story"));
         assert_eq!(feed.failed_sources, 1);
 
@@ -2056,13 +2262,19 @@ mod tests {
 
     #[test]
     fn article_text_stays_escaped_and_unicode_titles_render() {
-        let extracted =
-            extract_article_body("<article><p>&lt;example&gt; &amp; text</p></article>");
+        let extracted = extract_article_body(&scraper::Html::parse_document(
+            "<article><p>&lt;example&gt; &amp; text</p></article>",
+        ));
         assert_eq!(
             extracted.as_deref(),
             Some(r#"<p class="abody-p">&lt;example&gt; &amp; text</p>"#)
         );
-        assert!(extract_article_body("<article><p> </p></article>").is_none());
+        assert!(
+            extract_article_body(&scraper::Html::parse_document(
+                "<article><p> </p></article>"
+            ))
+            .is_none()
+        );
 
         let title = format!("{}📰", "a".repeat(199));
         let article = story(&title, "https://www.bbc.com/news", "");

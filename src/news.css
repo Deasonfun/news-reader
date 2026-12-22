@@ -1,0 +1,113 @@
+.news-page {
+    --paper: #fff;
+    --ink: #211f22;
+    --muted: #645f66;
+    --line: #e9e5e8;
+    --wash: #f7f5f6;
+    --lead: #f8f3f5;
+    --accent: #ad254e;
+    --accent-wash: #f9eef2;
+    color: var(--ink);
+    background: var(--paper);
+}
+
+html.dark-mode .news-page {
+    --paper: #171518;
+    --ink: #f4eff3;
+    --muted: #b9b0b8;
+    --line: #383238;
+    --wash: #231f24;
+    --lead: #2a2227;
+    --accent: #ff97b3;
+    --accent-wash: #3b2530;
+    color: var(--ink);
+    background: var(--paper);
+}
+
+body.news-page .topbar {
+    background: var(--paper);
+    border-color: var(--line);
+}
+
+.news-width {
+    width: min(1240px, calc(100% - 64px));
+    margin-inline: auto;
+}
+
+.news-page .ti {
+    height: 64px;
+    padding: 0;
+}
+
+body.news-page .logo {
+    color: var(--ink);
+    font-size: 27px;
+    letter-spacing: -.055em;
+}
+
+body.news-page .logo i {
+    color: var(--accent);
+}
+
+.masthead-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+body.news-page .ctrl-btn {
+    display: inline-flex;
+    align-items: center;
+    min-height: 36px;
+    padding: 6px 11px;
+    border-color: var(--line);
+    border-radius: 8px;
+    background: var(--paper);
+    color: var(--ink);
+    font-size: .875rem;
+    line-height: 1.25;
+    text-decoration: none;
+}
+
+body.news-page .ctrl-btn:hover {
+    background: var(--wash);
+}
+
+body.news-page .ctrl-btn:disabled {
+    opacity: .55;
+    cursor: default;
+}
+
+.news-page :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
+}
+
+@media (max-width: 880px) {
+    .news-width {
+        width: calc(100% - 40px);
+    }
+}
+
+@media (max-width: 620px) {
+    .news-width {
+        width: calc(100% - 32px);
+    }
+
+    .news-page .ti {
+        height: 56px;
+    }
+
+    body.news-page .logo {
+        font-size: 24px;
+    }
+
+    .masthead-actions {
+        gap: 5px;
+    }
+
+    body.news-page .ctrl-btn {
+        padding-inline: 7px;
+        font-size: .8rem;
+    }
+}

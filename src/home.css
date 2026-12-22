@@ -1,83 +1,3 @@
-.news-home {
-    --paper: #fff;
-    --ink: #211f22;
-    --muted: #645f66;
-    --line: #e9e5e8;
-    --wash: #f7f5f6;
-    --lead: #f8f3f5;
-    --accent: #ad254e;
-    --accent-wash: #f9eef2;
-    color: var(--ink);
-    background: var(--paper);
-}
-
-html.dark-mode .news-home {
-    --paper: #171518;
-    --ink: #f4eff3;
-    --muted: #b9b0b8;
-    --line: #383238;
-    --wash: #231f24;
-    --lead: #2a2227;
-    --accent: #ff97b3;
-    --accent-wash: #3b2530;
-    color: var(--ink);
-    background: var(--paper);
-}
-
-body.news-home .topbar {
-    background: var(--paper);
-    border-color: var(--line);
-}
-
-.home-width {
-    width: min(1240px, calc(100% - 64px));
-    margin-inline: auto;
-}
-
-.news-home .ti {
-    height: 64px;
-    padding: 0;
-}
-
-body.news-home .logo {
-    color: var(--ink);
-    font-size: 27px;
-    letter-spacing: -.055em;
-}
-
-body.news-home .logo i {
-    color: var(--accent);
-}
-
-.feed-actions {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-}
-
-body.news-home .ctrl-btn {
-    display: inline-flex;
-    align-items: center;
-    min-height: 36px;
-    padding: 6px 11px;
-    border-color: var(--line);
-    border-radius: 8px;
-    background: var(--paper);
-    color: var(--ink);
-    font-size: .875rem;
-    line-height: 1.25;
-    text-decoration: none;
-}
-
-body.news-home .ctrl-btn:hover {
-    background: var(--wash);
-}
-
-body.news-home .ctrl-btn:disabled {
-    opacity: .55;
-    cursor: default;
-}
-
 .home-categories {
     border-bottom: 1px solid var(--line);
 }
@@ -179,11 +99,6 @@ body.news-home .ctrl-btn:disabled {
 
 .story-card:hover .story-title {
     color: var(--accent);
-}
-
-.news-home :focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 3px;
 }
 
 .story-photo {
@@ -330,10 +245,6 @@ body.news-home .ctrl-btn:disabled {
 }
 
 @media (max-width: 880px) {
-    .home-width {
-        width: calc(100% - 40px);
-    }
-
     .story-grid {
         grid-template-columns: repeat(2, minmax(0, 1fr));
     }
@@ -345,27 +256,6 @@ body.news-home .ctrl-btn:disabled {
 }
 
 @media (max-width: 620px) {
-    .home-width {
-        width: calc(100% - 32px);
-    }
-
-    .news-home .ti {
-        height: 56px;
-    }
-
-    body.news-home .logo {
-        font-size: 24px;
-    }
-
-    .feed-actions {
-        gap: 5px;
-    }
-
-    body.news-home .ctrl-btn {
-        padding-inline: 7px;
-        font-size: .8rem;
-    }
-
     .home-content {
         padding-top: 24px;
     }
