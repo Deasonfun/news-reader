@@ -242,18 +242,71 @@ fn article_client() -> Client {
         .expect("article client configuration")
 }
 
-async fn fetch_article_html(client: &Client, link: &str) -> Option<String> {
-    let url = web_url(link).filter(is_publisher_url)?;
-    client
-        .get(url)
-        .send()
-        .await
-        .ok()?
-        .error_for_status()
-        .ok()?
+#[derive(Debug)]
+enum ArticleUnavailable {
+    Unsupported,
+    Redirect,
+    PublisherStatus(StatusCode),
+    Temporary,
+    NoText,
+}
+
+impl ArticleUnavailable {
+    fn message(&self) -> &str {
+        match self {
+            Self::PublisherStatus(
+                StatusCode::UNAUTHORIZED | StatusCode::PAYMENT_REQUIRED | StatusCode::FORBIDDEN,
+            ) => {
+                "The publisher declined this reader’s request. Open the original to read it on the publisher’s site."
+            }
+            Self::PublisherStatus(StatusCode::NOT_FOUND | StatusCode::GONE) => {
+                "The publisher’s article page is no longer available at this link."
+            }
+            Self::Unsupported | Self::Redirect => {
+                "Open the original to read this article on the publisher’s site."
+            }
+            error if error.can_retry() => {
+                "The reader couldn’t load the full article. You can try again or open the original."
+            }
+            _ => {
+                "The publisher’s page didn’t provide readable article text. Open the original to continue."
+            }
+        }
+    }
+
+    fn can_retry(&self) -> bool {
+        match self {
+            Self::Temporary => true,
+            Self::PublisherStatus(code) => {
+                code.is_server_error()
+                    || matches!(
+                        *code,
+                        StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+                    )
+            }
+            _ => false,
+        }
+    }
+}
+
+async fn fetch_article_html(client: &Client, link: &str) -> Result<String, ArticleUnavailable> {
+    let url = web_url(link)
+        .filter(is_publisher_url)
+        .ok_or(ArticleUnavailable::Unsupported)?;
+    let response = client.get(url).send().await.map_err(|error| {
+        if error.is_redirect() {
+            ArticleUnavailable::Redirect
+        } else {
+            ArticleUnavailable::Temporary
+        }
+    })?;
+    if !response.status().is_success() {
+        return Err(ArticleUnavailable::PublisherStatus(response.status()));
+    }
+    response
         .text()
         .await
-        .ok()
+        .map_err(|_| ArticleUnavailable::Temporary)
 }
 
 fn extract_image_from_html(html: &str) -> Option<String> {
@@ -435,31 +488,46 @@ fn is_valid_image_url(value: &str) -> bool {
 
 fn extract_article_body(html: &str) -> Option<String> {
     let doc = scraper::Html::parse_document(html);
-    for container in [
+    let restricted =
+        scraper::Selector::parse("meta[itemprop='isAccessibleForFree'][content='false']").unwrap();
+    if doc.select(&restricted).next().is_some() {
+        return None;
+    }
+
+    for selector in [
+        "[itemprop='articleBody'], section[name='articleBody'], [data-testid='article-body']",
         ".story__body, .article-body, .post-content, .entry-content",
         "article",
         "main, #main-content, #content",
     ] {
-        let selector = scraper::Selector::parse(container).unwrap();
+        let selector = scraper::Selector::parse(selector).unwrap();
         for element in doc.select(&selector) {
-            let paragraphs = extract_paragraphs(element, 0);
+            let paragraphs = extract_paragraphs(element);
             if !paragraphs.is_empty() {
                 return Some(paragraphs);
             }
         }
     }
-
-    let paragraphs = extract_paragraphs(doc.root_element(), 50);
-    (!paragraphs.is_empty()).then_some(paragraphs)
+    None
 }
 
-fn extract_paragraphs(element: scraper::ElementRef<'_>, minimum_length: usize) -> String {
-    let selector = scraper::Selector::parse("p").unwrap();
+fn extract_paragraphs(element: scraper::ElementRef<'_>) -> String {
+    let paragraphs = scraper::Selector::parse("p").unwrap();
+    let excluded = scraper::Selector::parse(
+        "[hidden], [aria-hidden='true'], dialog, [role='dialog'], aside, nav, header, footer, form",
+    )
+    .unwrap();
     element
-        .select(&selector)
+        .select(&paragraphs)
+        .filter(|paragraph| {
+            !paragraph
+                .ancestors()
+                .filter_map(scraper::ElementRef::wrap)
+                .any(|ancestor| excluded.matches(&ancestor))
+        })
         .filter_map(|paragraph| {
             let text = paragraph.text().collect::<String>();
-            (text.trim().chars().count() > minimum_length).then(|| p_tag(text.trim()))
+            (!text.trim().is_empty()).then(|| p_tag(text.trim()))
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -1175,11 +1243,16 @@ fn article_summary(s: &Story) -> String {
         .unwrap_or_default()
 }
 
-fn article_fallback(s: &Story) -> String {
+fn article_fallback(s: &Story, error: &ArticleUnavailable) -> String {
+    let retry = if error.can_retry() {
+        r#"<button type="button" class="ctrl-btn" data-retry-article>Try again</button>"#
+    } else {
+        ""
+    };
     format!(
-        "{}{}",
-        article_summary(s),
-        p_tag("Full text is unavailable here.")
+        r#"{summary}<p class="article-note" role="status">{message}</p>{retry}"#,
+        summary = article_summary(s),
+        message = esc(error.message()),
     )
 }
 
@@ -1195,30 +1268,56 @@ fn render_article(s: &Story) -> String {
     let body_html = if let Some(body) = &s.fetched_body {
         body.clone()
     } else if can_fetch {
-        let summary = article_summary(s);
-        if summary.is_empty() {
-            p_tag("Loading full article…")
-        } else {
-            summary
-        }
+        article_summary(s)
     } else {
-        article_fallback(s)
+        article_fallback(s, &ArticleUnavailable::Unsupported)
     };
     let auto_fetch = if can_fetch && s.fetched_body.is_none() {
-        format!(
-            " hx-get=\"/article/fetch/{}\" hx-trigger=\"load\" hx-swap=\"innerHTML\"",
-            s.slug()
-        )
+        format!(r#" data-article-url="/article/fetch/{}""#, s.slug())
     } else {
         String::new()
     };
 
     let page_js = r#"function applyTheme(){var v=localStorage.getItem('darkMode');if(v==='true'||(v===null&&window.matchMedia('(prefers-color-scheme: dark)').matches)){document.documentElement.classList.add('dark-mode')}else{document.documentElement.classList.remove('dark-mode')}}
 function toggleTheme(){var dark=document.documentElement.classList.toggle('dark-mode');localStorage.setItem('darkMode',dark?'true':'false');var b=document.getElementById('theme-btn');if(b){b.textContent=dark?'☀ Light':'☾ Dark';}}
-applyTheme();window.addEventListener('load',function(){var b=document.getElementById('theme-btn');if(b){b.textContent=document.documentElement.classList.contains('dark-mode')?'☀ Light':'☾ Dark';}});"#;
+applyTheme();window.addEventListener('load',function(){var b=document.getElementById('theme-btn');if(b){b.textContent=document.documentElement.classList.contains('dark-mode')?'☀ Light':'☾ Dark';}});
+
+document.addEventListener('DOMContentLoaded', () => {
+    const body = document.querySelector('[data-article-url]');
+    if (!body) return;
+    const notice = document.createElement('p');
+    notice.className = 'article-note';
+    notice.setAttribute('role', 'status');
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'ctrl-btn';
+    retry.textContent = 'Try again';
+    retry.addEventListener('click', loadArticle);
+
+    async function loadArticle() {
+        body.querySelector('[data-retry-article]')?.remove();
+        retry.remove();
+        body.querySelector('.article-note')?.remove();
+        notice.textContent = 'Loading article text…';
+        body.append(notice);
+        try {
+            const result = await fetch(body.dataset.articleUrl);
+            if (!result.ok) throw new Error('Article request failed');
+            body.innerHTML = await result.text();
+        } catch (error) {
+            notice.textContent = 'The reader couldn’t load the full article. You can try again or open the original.';
+            body.append(retry);
+        }
+    }
+
+    body.addEventListener('click', event => {
+        if (event.target.matches('[data-retry-article]')) loadArticle();
+    });
+    loadArticle();
+});"#;
 
     format!(
-        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0\"><title>{t}</title><style>{css}</style><script src=\"https://unpkg.com/htmx.org@2.0.4\"></script><script>{page_js}</script></head><body><nav class=\"topbar\"><div class=\"ti\"><div style=\"display:flex;gap:10px;align-items:center;\"><a href=\"/\" class=\"back\">&#8592;</a><a href=\"/\" class=\"logo\">News.</a></div><button id=\"theme-btn\" class=\"ctrl-btn\" onclick=\"toggleTheme()\">☾ Dark</button></div></nav><div class=\"art\"><span class=\"tag-lg\" style=\"background:{col}30;color:{c};\">{cat}</span><h1 class=\"atitle\">{ttl}</h1><div class=\"ameta\"><strong>{src}</strong> &#x2022; {date}</div>{img}<a href=\"{link}\" class=\"link\" target=\"_blank\" rel=\"noopener\">Open original &#8599;</a><div id=\"article-body\" class=\"abody\"{auto_fetch}>{body_html}</div></div></body></html>",
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0\"><title>{t}</title><style>{css}</style><script>{page_js}</script></head><body><nav class=\"topbar\"><div class=\"ti\"><div style=\"display:flex;gap:10px;align-items:center;\"><a href=\"/\" class=\"back\">&#8592;</a><a href=\"/\" class=\"logo\">News.</a></div><button id=\"theme-btn\" class=\"ctrl-btn\" onclick=\"toggleTheme()\">☾ Dark</button></div></nav><div class=\"art\"><span class=\"tag-lg\" style=\"background:{col}30;color:{c};\">{cat}</span><h1 class=\"atitle\">{ttl}</h1><div class=\"ameta\"><strong>{src}</strong> &#x2022; {date}</div>{img}<a href=\"{link}\" class=\"link\" target=\"_blank\" rel=\"noopener\">Read on {src} &#8599;</a><div id=\"article-body\" class=\"abody\"{auto_fetch}>{body_html}</div></div></body></html>",
         t = esc(&s.title),
         css = make_css(),
         col = color,
@@ -1329,7 +1428,7 @@ async fn article_image_handler(
 
     let html = fetch_article_html(&state.article_client, &story.link)
         .await
-        .ok_or(StatusCode::NOT_FOUND)?;
+        .map_err(|_| StatusCode::NOT_FOUND)?;
     let image = extract_image_from_html(&html).ok_or(StatusCode::NOT_FOUND)?;
     let mut feed = state.feed.lock().unwrap();
     for item in feed.stories_mut().filter(|item| item.link == story.link) {
@@ -1354,11 +1453,20 @@ async fn fetch_article_handler(
         return Ok(Html(body));
     }
 
-    let body = fetch_article_html(&state.article_client, &story.link)
+    let body = match fetch_article_html(&state.article_client, &story.link)
         .await
-        .and_then(|html| extract_article_body(&html));
-    let Some(body) = body else {
-        return Ok(Html(article_fallback(&story)));
+        .and_then(|html| extract_article_body(&html).ok_or(ArticleUnavailable::NoText))
+    {
+        Ok(body) => body,
+        Err(error) => {
+            info!(
+                source = story.source_name,
+                story_id = id,
+                ?error,
+                "Article text unavailable"
+            );
+            return Ok(Html(article_fallback(&story, &error)));
+        }
     };
     let mut feed = state.feed.lock().unwrap();
     for item in feed.stories_mut().filter(|item| item.link == story.link) {
@@ -1454,6 +1562,49 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn article_loading_distinguishes_denied_requests_from_temporary_failures() {
+        let article = story("Headline", "https://www.nytimes.com/example", "");
+        let blocked = article_fallback(
+            &article,
+            &ArticleUnavailable::PublisherStatus(StatusCode::FORBIDDEN),
+        );
+        assert!(blocked.contains("A useful summary."));
+        assert!(blocked.contains("The publisher declined this reader’s request."));
+        assert!(!blocked.contains("data-retry-article"));
+
+        let temporary = article_fallback(
+            &article,
+            &ArticleUnavailable::PublisherStatus(StatusCode::SERVICE_UNAVAILABLE),
+        );
+        assert!(temporary.contains("A useful summary."));
+        assert!(temporary.contains("data-retry-article"));
+        assert!(ArticleUnavailable::PublisherStatus(StatusCode::TOO_MANY_REQUESTS).can_retry());
+    }
+
+    #[test]
+    fn article_extraction_prefers_public_body_and_skips_restricted_pages() {
+        let html = r#"<article>
+            <header><p>Article byline</p></header>
+            <section name="articleBody">
+                <p>First paragraph.</p><aside><p>Newsletter promotion</p></aside>
+                <div hidden><p>Hidden content.</p></div><p>Second paragraph.</p>
+            </section>
+            </article>"#;
+        let text = extract_article_body(html).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "{}\n{}",
+                p_tag("First paragraph."),
+                p_tag("Second paragraph.")
+            )
+        );
+        let restricted = format!(r#"<meta itemprop="isAccessibleForFree" content="false">{html}"#);
+        assert!(extract_article_body(&restricted).is_none());
+        assert!(extract_article_body("<body><p>Site-wide notice.</p></body>").is_none());
     }
 
     #[test]
@@ -1611,6 +1762,6 @@ mod tests {
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let html = std::str::from_utf8(&body).unwrap();
         assert!(html.contains("A useful summary."));
-        assert!(html.contains("Full text is unavailable here."));
+        assert!(html.contains("Open the original to read this article on the publisher’s site."));
     }
 }
