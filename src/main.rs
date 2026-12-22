@@ -1,3 +1,5 @@
+mod feeds;
+
 use axum::{
     Form, Router,
     extract::{Path, Query, State},
@@ -6,6 +8,7 @@ use axum::{
     routing::{get, post},
 };
 use chrono::{DateTime, Utc};
+use feeds::{FEEDS, FeedDef};
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -254,26 +257,16 @@ fn web_url(value: &str) -> Option<Url> {
 }
 
 fn is_publisher_url(url: &Url) -> bool {
-    const PUBLISHERS: &[&str] = &[
-        "bbc.co.uk",
-        "bbc.com",
-        "bbci.co.uk",
-        "arstechnica.com",
-        "techcrunch.com",
-        "cbsnews.com",
-        "nytimes.com",
-        "wired.com",
-        "theguardian.com",
-        "npr.org",
-        "aljazeera.com",
-    ];
     matches!(url.scheme(), "http" | "https")
         && url.port().is_none()
         && url.username().is_empty()
         && url.password().is_none()
-        && url
-            .host_str()
-            .is_some_and(|host| PUBLISHERS.iter().any(|domain| matches_domain(host, domain)))
+        && url.host_str().is_some_and(|host| {
+            FEEDS
+                .iter()
+                .flat_map(|feed| feed.article_domains)
+                .any(|domain| matches_domain(host, domain))
+        })
 }
 
 fn supports_inline_reading(story: &Story) -> bool {
@@ -838,55 +831,6 @@ fn cat_color(cat: &str) -> (&'static str, &'static str) {
     }
 }
 
-struct FeedDef {
-    url: &'static str,
-    name: &'static str,
-}
-const FEEDS: &[FeedDef] = &[
-    FeedDef {
-        url: "https://www.bbc.co.uk/news/rss.xml",
-        name: "BBC News",
-    },
-    FeedDef {
-        url: "https://feeds.arstechnica.com/arstechnica/index",
-        name: "Ars Technica",
-    },
-    FeedDef {
-        url: "https://feeds.bbci.co.uk/news/world/rss.xml",
-        name: "BBC World",
-    },
-    FeedDef {
-        url: "https://feeds.feedburner.com/TechCrunch/",
-        name: "TechCrunch",
-    },
-    // Additional publications
-    // Replaced failing sources with alternative stable feeds
-    FeedDef {
-        url: "https://www.cbsnews.com/latest/rss/main",
-        name: "CBS News",
-    },
-    FeedDef {
-        url: "https://rss.nytimes.com/services/xml/rss/nyt/HomePage.xml",
-        name: "NYTimes",
-    },
-    FeedDef {
-        url: "https://www.wired.com/feed/rss",
-        name: "Wired",
-    },
-    FeedDef {
-        url: "https://www.theguardian.com/world/rss",
-        name: "The Guardian",
-    },
-    FeedDef {
-        url: "https://feeds.npr.org/1001/rss.xml",
-        name: "NPR",
-    },
-    FeedDef {
-        url: "https://www.aljazeera.com/xml/rss/all.xml",
-        name: "Al Jazeera",
-    },
-];
-
 fn feed_image(item: &rss::Item, base: &Url, media_prefix: &str) -> Option<String> {
     let resolve = |value: &str| base.join(value).ok().and_then(|url| web_url(url.as_str()));
     if let Some(image) = item
@@ -982,7 +926,10 @@ async fn fetch_feed(client: &Client, def: &FeedDef) -> Option<Vec<Story>> {
                     pub_date: item.pub_date().and_then(parse_publication_date),
                     fetched_body: None,
                 };
-                story.category = categorize(&story);
+                story.category = match def.category {
+                    Some(category) => category.to_owned(),
+                    None => categorize(&story),
+                };
                 Some(story)
             })
             .collect(),
@@ -997,7 +944,7 @@ fn parse_publication_date(value: &str) -> Option<DateTime<Utc>> {
 }
 
 async fn refresh(state: &AppState, _guard: OwnedMutexGuard<()>) {
-    const MAX_CONCURRENT_FEEDS: usize = 4;
+    const MAX_CONCURRENT_FEEDS: usize = 8;
     let mut tasks = JoinSet::new();
     let mut pending = FEEDS.iter();
     let mut results = Vec::with_capacity(FEEDS.len());
