@@ -119,13 +119,58 @@ struct PageQuery {
     sort: StorySort,
 }
 
+struct ReaderFont {
+    id: &'static str,
+    label: &'static str,
+    stack: &'static str,
+}
+
+const READER_FONTS: &[ReaderFont] = &[
+    ReaderFont {
+        id: "system",
+        label: "System default",
+        stack: "-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', sans-serif",
+    },
+    ReaderFont {
+        id: "classic-sans",
+        label: "Classic sans",
+        stack: "Arial, 'Liberation Sans', sans-serif",
+    },
+    ReaderFont {
+        id: "humanist-sans",
+        label: "Humanist sans",
+        stack: "'Trebuchet MS', 'IBM Plex Sans', 'Noto Sans', sans-serif",
+    },
+    ReaderFont {
+        id: "classic-serif",
+        label: "Classic serif",
+        stack: "Georgia, 'Liberation Serif', serif",
+    },
+    ReaderFont {
+        id: "book-serif",
+        label: "Book serif",
+        stack: "'Palatino Linotype', 'Book Antiqua', Palatino, 'DejaVu Serif', serif",
+    },
+    ReaderFont {
+        id: "monospace",
+        label: "Monospace",
+        stack: "ui-monospace, SFMono-Regular, Consolas, 'DejaVu Sans Mono', monospace",
+    },
+];
+
+fn reader_font(id: &str) -> Option<&'static ReaderFont> {
+    READER_FONTS.iter().find(|font| font.id == id)
+}
+
 const SETTINGS_COOKIE: &str = "news_reader_settings";
+const FONT_COOKIE: &str = "news_reader_font";
 const HIDDEN_SOURCES_COOKIE: &str = "news_reader_hidden_sources";
 
 struct ReaderSettings {
     show_unsupported: bool,
     open_unsupported: bool,
     hidden_sources: HashSet<String>,
+    font: &'static ReaderFont,
 }
 
 impl ReaderSettings {
@@ -144,6 +189,9 @@ impl ReaderSettings {
             show_unsupported: !matches!(preference, Some("00" | "01")),
             open_unsupported: matches!(preference, Some("01" | "11")),
             hidden_sources,
+            font: cookie_value(headers, FONT_COOKIE)
+                .and_then(reader_font)
+                .unwrap_or(&READER_FONTS[0]),
         }
     }
 
@@ -171,6 +219,7 @@ impl ReaderSettings {
         for (name, value) in [
             (SETTINGS_COOKIE, preferences.as_str()),
             (HIDDEN_SOURCES_COOKIE, url.query().unwrap_or_default()),
+            (FONT_COOKIE, self.font.id),
         ] {
             let cookie =
                 format!("{name}={value}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax");
@@ -1117,6 +1166,9 @@ fn render_settings(query: &PageQuery, settings: &ReaderSettings) -> Html<String>
         .settings-list { background: #fff; border: 1px solid #e5e5ea; border-radius: 12px; overflow: hidden; }
         .setting-row { display: flex; align-items: center; gap: 16px; justify-content: space-between; min-height: 48px; padding: 10px 16px; cursor: pointer; }
         .setting-row + .setting-row { border-top: 1px solid #e5e5ea; }
+        .font-select { max-width: 100%; font: inherit; color: inherit; padding: 5px 8px; background: #fff; border: 1px solid #909097; border-radius: 8px; }
+        html.dark-mode .font-select { background: #1f2430; border-color: #767680; }
+        html.dark-mode { color-scheme: dark; }
         .source-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; background: #e5e5ea; }
         .source-list .setting-row { background: #fff; border: 0; }
         .setting-switch { appearance: none; flex: 0 0 auto; width: 40px; height: 24px; position: relative; border: 1px solid #909097; border-radius: 999px; background: #76767d; cursor: pointer; }
@@ -1145,9 +1197,22 @@ fn render_settings(query: &PageQuery, settings: &ReaderSettings) -> Html<String>
         ));
     }
 
+    let mut font_options = String::new();
+    for font in READER_FONTS {
+        let selected = if font.id == settings.font.id {
+            " selected"
+        } else {
+            ""
+        };
+        font_options.push_str(&format!(
+            r#"<option value="{}"{}>{}</option>"#,
+            font.id, selected, font.label,
+        ));
+    }
+
     Html(format!(
         r#"<!DOCTYPE html>
-        <html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">
+        <html lang="en" data-font="{font}"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">
         <title>Settings · News</title><style>{css}{SETTINGS_CSS}</style><script>{THEME_SCRIPT}</script></head>
         <body><nav class="topbar"><div class="ti">
             <a href="{back}" class="logo">News<i>.</i></a>
@@ -1157,6 +1222,12 @@ fn render_settings(query: &PageQuery, settings: &ReaderSettings) -> Html<String>
             <a href="{back}" class="back">← Back to feed</a>
             <h1>Settings</h1>
             <form method="post" action="{action}">
+                <fieldset class="settings-group">
+                    <legend>Appearance</legend>
+                    <div class="settings-list">
+                        <label class="setting-row">Font<select class="font-select" id="reader-font" name="font">{font_options}</select></label>
+                    </div>
+                </fieldset>
                 <fieldset class="settings-group">
                     <legend>Article previews</legend>
                     <p>Unsupported articles can be read on the publisher’s site.</p>
@@ -1173,8 +1244,15 @@ fn render_settings(query: &PageQuery, settings: &ReaderSettings) -> Html<String>
                 </fieldset>
                 <div class="settings-save"><button class="ctrl-btn" type="submit">Save settings</button></div>
             </form>
-        </main></body></html>"#,
+        </main>
+        <script>
+            document.getElementById('reader-font').addEventListener('change', event => {{
+                document.documentElement.dataset.font = event.target.value;
+            }});
+        </script>
+        </body></html>"#,
         css = make_css(),
+        font = settings.font.id,
         back = esc(&feed_url(query.category.as_deref(), query.sort)),
         action = esc(&settings_url(query)),
         show = if settings.show_unsupported {
@@ -1374,7 +1452,8 @@ fn render_index(
 
 "#;
     Html(format!(
-        r#"<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><title>News</title><style>{css}</style><script>{THEME_SCRIPT}</script><script>{page_js}</script></head><body><nav class="topbar"><div class="ti"><a href="/" class="logo">News<i>.</i></a><div class="feed-actions"><button id="theme-btn" class="ctrl-btn" onclick="toggleTheme()">☾ Dark</button><a class="ctrl-btn settings-link" href="{settings_url}">Settings</a><form method="post" action="{refresh_action}"><button type="submit" class="ctrl-btn"{refresh_disabled}>⟳ Refresh</button></form></div></div></nav><nav class="tabs" aria-label="Categories"><div class="tbi">{tabs}</div></nav><main class="main"><div class="feed-controls">{sort_links}<p class="feed-status" role="status"{refresh_marker}>{refresh_status}</p></div>{body_content}</main><footer>News Aggregator — Stories from around the web.</footer></body></html>"#,
+        r#"<!DOCTYPE html><html lang="en" data-font="{font}"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><title>News</title><style>{css}</style><script>{THEME_SCRIPT}</script><script>{page_js}</script></head><body><nav class="topbar"><div class="ti"><a href="/" class="logo">News<i>.</i></a><div class="feed-actions"><button id="theme-btn" class="ctrl-btn" onclick="toggleTheme()">☾ Dark</button><a class="ctrl-btn settings-link" href="{settings_url}">Settings</a><form method="post" action="{refresh_action}"><button type="submit" class="ctrl-btn"{refresh_disabled}>⟳ Refresh</button></form></div></div></nav><nav class="tabs" aria-label="Categories"><div class="tbi">{tabs}</div></nav><main class="main"><div class="feed-controls">{sort_links}<p class="feed-status" role="status"{refresh_marker}>{refresh_status}</p></div>{body_content}</main><footer>News Aggregator — Stories from around the web.</footer></body></html>"#,
+        font = settings.font.id,
         refresh_action = esc(&refresh_action),
         refresh_disabled = if refreshing { " disabled" } else { "" },
         refresh_marker = if refreshing { " data-refreshing" } else { "" },
@@ -1407,7 +1486,7 @@ fn article_fallback(s: &Story, error: &ArticleUnavailable) -> String {
     )
 }
 
-fn render_article(s: &Story) -> String {
+fn render_article(s: &Story, font: &ReaderFont) -> String {
     let (color, _) = cat_color(&s.category);
     let img = if let Some(ref url) = s.image_url {
         format!("<img class=\"ai\" src=\"{u}\" alt=\"\">", u = esc(url))
@@ -1464,8 +1543,9 @@ fn render_article(s: &Story) -> String {
 });"#;
 
     format!(
-        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0\"><title>{t}</title><style>{css}</style><script>{THEME_SCRIPT}</script><script>{page_js}</script></head><body><nav class=\"topbar\"><div class=\"ti\"><div style=\"display:flex;gap:10px;align-items:center;\"><a href=\"/\" class=\"back\">&#8592;</a><a href=\"/\" class=\"logo\">News.</a></div><button id=\"theme-btn\" class=\"ctrl-btn\" onclick=\"toggleTheme()\">☾ Dark</button></div></nav><div class=\"art\"><span class=\"tag-lg\" style=\"background:{col}30;color:{c};\">{cat}</span><h1 class=\"atitle\">{ttl}</h1><div class=\"ameta\"><strong>{src}</strong> &#x2022; {date}</div>{img}<a href=\"{link}\" class=\"link\" target=\"_blank\" rel=\"noopener\">Read on {src} &#8599;</a><div id=\"article-body\" class=\"abody\"{auto_fetch}>{body_html}</div></div></body></html>",
+        "<!DOCTYPE html><html lang=\"en\" data-font=\"{font}\"><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1.0\"><title>{t}</title><style>{css}</style><script>{THEME_SCRIPT}</script><script>{page_js}</script></head><body><nav class=\"topbar\"><div class=\"ti\"><div style=\"display:flex;gap:10px;align-items:center;\"><a href=\"/\" class=\"back\">&#8592;</a><a href=\"/\" class=\"logo\">News.</a></div><button id=\"theme-btn\" class=\"ctrl-btn\" onclick=\"toggleTheme()\">☾ Dark</button></div></nav><div class=\"art\"><span class=\"tag-lg\" style=\"background:{col}30;color:{c};\">{cat}</span><h1 class=\"atitle\">{ttl}</h1><div class=\"ameta\"><strong>{src}</strong> &#x2022; {date}</div>{img}<a href=\"{link}\" class=\"link\" target=\"_blank\" rel=\"noopener\">Read on {src} &#8599;</a><div id=\"article-body\" class=\"abody\"{auto_fetch}>{body_html}</div></div></body></html>",
         t = esc(&s.title),
+        font = font.id,
         css = make_css(),
         col = color,
         c = color,
@@ -1480,7 +1560,14 @@ fn render_article(s: &Story) -> String {
 }
 
 fn make_css() -> String {
-    "body{font-family:-apple-system,BlinkMacSystemFont,'SF Pro Display','Segoe UI',sans-serif;background:#f5f5f7;color:#1d1d1f;line-height:1.5;-webkit-font-smoothing:antialiased;transition:background .2s,color .2s}*{margin:0;padding:0;box-sizing:border-box}.topbar{position:sticky;top:0;z-index:100;background:rgba(245,245,247,.85);backdrop-filter:blur(20px);border-bottom:1px solid #e5e5ea}.ti{max-width:1400px;margin:0 auto;padding:0 24px;height:56px;display:flex;align-items:center;justify-content:space-between}.logo{font-size:22px;font-weight:700;color:#1d1d1f;text-decoration:none;letter-spacing:-.5px}.logo i{color:#0071e3;font-style:normal}.ctrl-btn{background:#fff;border:1px solid #e5e5ea;border-radius:10px;padding:8px 12px;font-size:14px;cursor:pointer;color:#1d1d1f}.tabs{background:rgba(245,245,247,.85);backdrop-filter:blur(20px)}.tbi{max-width:1400px;margin:0 auto;padding:0 24px;display:flex;gap:4px;overflow-x:auto;scrollbar-width:none}.tbi::-webkit-scrollbar{display:none}.tab{padding:12px 18px;font-size:14px;font-weight:500;color:#6e6e73;background:none;border:none;white-space:nowrap;cursor:pointer;border-bottom:2px solid transparent;transition:all .2s}.tab:hover{color:#1d1d1f}.tab.active{color:#0071e3;border-bottom-color:#0071e3}.main{max-width:1400px;margin:0 auto;padding:24px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:20px;margin-bottom:32px}.card{background:#fff;border-radius:16px;overflow:hidden;box-shadow:0 2px 12px rgba(0,0,0,.08);transition:all .3s;text-decoration:none;color:inherit;display:flex;flex-direction:column}.card:hover{transform:translateY(-4px);box-shadow:0 8px 30px rgba(0,0,0,.12)}.ci{width:100%;height:190px;object-fit:cover;background:linear-gradient(135deg,#e8f0fe,#f5f5f7)}.ci[hidden]{display:none}.cb{padding:18px;flex:1;display:flex;flex-direction:column}.cs{font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.5px;color:#0071e3;margin-bottom:8px}.ct{font-size:17px;font-weight:650;line-height:1.35;letter-spacing:-.2px;margin-bottom:10px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}.cd{font-size:14px;color:#6e6e73;line-height:1.5;flex:1;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}.cf{padding-top:14px;margin-top:auto;font-size:12px;color:#6e6e73;display:flex;justify-content:space-between;align-items:center}.tag{padding:3px 10px;border-radius:20px;font-size:11px;font-weight:600}footer{max-width:1400px;margin:60px auto 0;padding:24px;text-align:center;font-size:13px;color:#8e8e93;border-top:1px solid #e5e5ea}.empty{text-align:center;padding:80px;color:#6e6e73}@media(max-width:768px){.grid{grid-template-columns:1fr}.main{padding:16px}.ci{height:160px}.ct{font-size:16px}}.art{max-width:800px;margin:0 auto;padding:40px 24px}.back{display:inline-flex;align-items:center;gap:6px;color:#0071e3;text-decoration:none;font-weight:500;padding-right:16px}.tag-lg{display:inline-block;padding:6px 16px;border-radius:20px;font-size:13px;font-weight:600;margin-bottom:16px}.atitle{font-size:36px;font-weight:750;line-height:1.2;letter-spacing:-.8px;margin-bottom:16px}.ameta{font-size:14px;color:#6e6e73;margin-bottom:32px;padding-bottom:24px;border-bottom:1px solid #e5e5ea}.ai{width:100%;border-radius:16px;margin-bottom:32px;max-height:400px;object-fit:cover}.abody{font-size:17px;line-height:1.75}.abody p{margin-bottom:20px}.link{display:inline-flex;align-items:center;gap:8px;background:#0071e3;color:#fff;padding:14px 28px;border-radius:12px;text-decoration:none;font-weight:600;margin-top:32px}.link:hover{opacity:.9}.abody-p{margin-bottom:20px;white-space:pre-wrap}html.dark-mode body{background:#111318;color:#e5e7eb}html.dark-mode .topbar,html.dark-mode .tabs{background:rgba(17,19,24,.88);border-color:#2a2f3a}html.dark-mode .logo{color:#f3f4f6}html.dark-mode .card{background:#1b1f27;box-shadow:0 2px 12px rgba(0,0,0,.45)}html.dark-mode .cd,html.dark-mode .cf,html.dark-mode .ameta,html.dark-mode footer,html.dark-mode .empty{color:#aab2c0}html.dark-mode .ctrl-btn{background:#1f2430;border-color:#394154;color:#eef2ff}html.dark-mode .tab{color:#9aa3b2}html.dark-mode .tab:hover{color:#eef2ff}html.dark-mode .ci{background:linear-gradient(135deg,#243042,#1a1f2b)}".into()
+    let mut css: String = "body{font-family:var(--reader-font,sans-serif);background:#f5f5f7;color:#1d1d1f;line-height:1.5;-webkit-font-smoothing:antialiased;transition:background .2s,color .2s}*{margin:0;padding:0;box-sizing:border-box}.topbar{position:sticky;top:0;z-index:100;background:rgba(245,245,247,.85);backdrop-filter:blur(20px);border-bottom:1px solid #e5e5ea}.ti{max-width:1400px;margin:0 auto;padding:0 24px;height:56px;display:flex;align-items:center;justify-content:space-between}.logo{font-size:22px;font-weight:700;color:#1d1d1f;text-decoration:none;letter-spacing:-.5px}.logo i{color:#0071e3;font-style:normal}.ctrl-btn{font-family:inherit;background:#fff;border:1px solid #e5e5ea;border-radius:10px;padding:8px 12px;font-size:14px;cursor:pointer;color:#1d1d1f}.tabs{background:rgba(245,245,247,.85);backdrop-filter:blur(20px)}.tbi{max-width:1400px;margin:0 auto;padding:0 24px;display:flex;gap:4px;overflow-x:auto;scrollbar-width:none}.tbi::-webkit-scrollbar{display:none}.tab{padding:12px 18px;font-size:14px;font-weight:500;color:#6e6e73;background:none;border:none;white-space:nowrap;cursor:pointer;border-bottom:2px solid transparent;transition:all .2s}.tab:hover{color:#1d1d1f}.tab.active{color:#0071e3;border-bottom-color:#0071e3}.main{max-width:1400px;margin:0 auto;padding:24px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:20px;margin-bottom:32px}.card{background:#fff;border-radius:16px;overflow:hidden;box-shadow:0 2px 12px rgba(0,0,0,.08);transition:all .3s;text-decoration:none;color:inherit;display:flex;flex-direction:column}.card:hover{transform:translateY(-4px);box-shadow:0 8px 30px rgba(0,0,0,.12)}.ci{width:100%;height:190px;object-fit:cover;background:linear-gradient(135deg,#e8f0fe,#f5f5f7)}.ci[hidden]{display:none}.cb{padding:18px;flex:1;display:flex;flex-direction:column}.cs{font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.5px;color:#0071e3;margin-bottom:8px}.ct{font-size:17px;font-weight:650;line-height:1.35;letter-spacing:-.2px;margin-bottom:10px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}.cd{font-size:14px;color:#6e6e73;line-height:1.5;flex:1;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}.cf{padding-top:14px;margin-top:auto;font-size:12px;color:#6e6e73;display:flex;justify-content:space-between;align-items:center}.tag{padding:3px 10px;border-radius:20px;font-size:11px;font-weight:600}footer{max-width:1400px;margin:60px auto 0;padding:24px;text-align:center;font-size:13px;color:#8e8e93;border-top:1px solid #e5e5ea}.empty{text-align:center;padding:80px;color:#6e6e73}@media(max-width:768px){.grid{grid-template-columns:1fr}.main{padding:16px}.ci{height:160px}.ct{font-size:16px}}.art{max-width:800px;margin:0 auto;padding:40px 24px}.back{display:inline-flex;align-items:center;gap:6px;color:#0071e3;text-decoration:none;font-weight:500;padding-right:16px}.tag-lg{display:inline-block;padding:6px 16px;border-radius:20px;font-size:13px;font-weight:600;margin-bottom:16px}.atitle{font-size:36px;font-weight:750;line-height:1.2;letter-spacing:-.8px;margin-bottom:16px}.ameta{font-size:14px;color:#6e6e73;margin-bottom:32px;padding-bottom:24px;border-bottom:1px solid #e5e5ea}.ai{width:100%;border-radius:16px;margin-bottom:32px;max-height:400px;object-fit:cover}.abody{font-size:17px;line-height:1.75}.abody p{margin-bottom:20px}.link{display:inline-flex;align-items:center;gap:8px;background:#0071e3;color:#fff;padding:14px 28px;border-radius:12px;text-decoration:none;font-weight:600;margin-top:32px}.link:hover{opacity:.9}.abody-p{margin-bottom:20px;white-space:pre-wrap}html.dark-mode body{background:#111318;color:#e5e7eb}html.dark-mode .topbar,html.dark-mode .tabs{background:rgba(17,19,24,.88);border-color:#2a2f3a}html.dark-mode .logo{color:#f3f4f6}html.dark-mode .card{background:#1b1f27;box-shadow:0 2px 12px rgba(0,0,0,.45)}html.dark-mode .cd,html.dark-mode .cf,html.dark-mode .ameta,html.dark-mode footer,html.dark-mode .empty{color:#aab2c0}html.dark-mode .ctrl-btn{background:#1f2430;border-color:#394154;color:#eef2ff}html.dark-mode .tab{color:#9aa3b2}html.dark-mode .tab:hover{color:#eef2ff}html.dark-mode .ci{background:linear-gradient(135deg,#243042,#1a1f2b)}".into();
+    for font in READER_FONTS {
+        css.push_str(&format!(
+            "html[data-font='{}']{{--reader-font:{}}}",
+            font.id, font.stack
+        ));
+    }
+    css
 }
 
 async fn index_handler(
@@ -1554,6 +1641,9 @@ async fn save_settings(
     let mut settings = ReaderSettings::from_headers(&headers);
     settings.show_unsupported = checked("show_unsupported");
     settings.open_unsupported = checked("open_unsupported");
+    if let Some(font) = values.get("font").and_then(|id| reader_font(id)) {
+        settings.font = font;
+    }
     if checked("sources_present") {
         settings.hidden_sources = FEEDS
             .iter()
@@ -1584,6 +1674,7 @@ async fn refresh_status(State(state): State<AppState>) -> axum::Json<serde_json:
 async fn article_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> impl IntoResponse {
     let story = state
         .feed
@@ -1593,7 +1684,17 @@ async fn article_handler(
         .find(|s| s.slug() == id)
         .cloned();
     match story {
-        Some(s) => Html(render_article(&s)).into_response(),
+        Some(s) => (
+            [
+                (header::CACHE_CONTROL, "private, no-cache"),
+                (header::VARY, "Cookie"),
+            ],
+            Html(render_article(
+                &s,
+                ReaderSettings::from_headers(&headers).font,
+            )),
+        )
+            .into_response(),
         None => (
             StatusCode::NOT_FOUND,
             Html("<h1>Not Found</h1><a href='/'>Back</a>"),
@@ -1885,7 +1986,7 @@ mod tests {
 
         let title = format!("{}📰", "a".repeat(199));
         let article = story(&title, "https://www.bbc.com/news", "");
-        let html = render_article(&article);
+        let html = render_article(&article, &READER_FONTS[0]);
         assert!(html.contains(&format!(r#"<h1 class="atitle">{title}</h1>"#)));
     }
 
@@ -2098,6 +2199,72 @@ mod tests {
                 html.contains(r#"name="source:BBC News" value="true" checked"#),
                 enabled
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn font_preference_applies_to_settings_feed_and_articles() {
+        let mut feed = FeedSnapshot::default();
+        let bbc = story("BBC headline", "https://www.bbc.com/news/example", "");
+        let article = format!("/article/{}", bbc.slug());
+        feed.apply_refresh(vec![("BBC News", Some(vec![bbc]))]);
+        let app = router(AppState {
+            feed: Arc::new(Mutex::new(feed)),
+            refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            feed_client: Client::new(),
+            article_client: article_client(),
+        });
+
+        let mut cookie = String::new();
+        for (value, expected) in [
+            ("book-serif", "book-serif"),
+            ("unknown", "book-serif"),
+            ("system", "system"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/settings?sort=latest")
+                        .method("POST")
+                        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                        .header(header::COOKIE, &cookie)
+                        .body(Body::from(format!("show_unsupported=true&font={value}")))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+            assert_eq!(response.headers()[header::LOCATION], "/?sort=latest");
+            cookie = response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .map(|value| value.to_str().unwrap().split(';').next().unwrap())
+                .collect::<Vec<_>>()
+                .join("; ");
+            assert!(cookie.contains(&format!("{FONT_COOKIE}={expected}")));
+
+            for path in ["/settings", "/", article.as_str()] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(path)
+                            .header(header::COOKIE, &cookie)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.headers()[header::VARY], "Cookie");
+                let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                let html = std::str::from_utf8(&body).unwrap();
+                assert!(html.contains(&format!(r#"data-font="{expected}""#)));
+                if path == "/settings" {
+                    assert!(html.contains(&format!(r#"value="{expected}" selected"#)));
+                }
+            }
         }
     }
 
