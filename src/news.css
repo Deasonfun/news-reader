@@ -78,6 +78,20 @@ body.news-page .ctrl-btn:disabled {
     cursor: default;
 }
 
+.back-to-feed {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    color: var(--muted);
+    font-size: .875rem;
+    font-weight: 600;
+    text-decoration: none;
+}
+
+.back-to-feed:hover {
+    color: var(--accent);
+}
+
 .news-page :focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 3px;

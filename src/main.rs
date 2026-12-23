@@ -1234,41 +1234,12 @@ fn settings_url(query: &PageQuery) -> String {
 }
 
 fn render_settings(query: &PageQuery, settings: &ReaderSettings) -> Html<String> {
-    const SETTINGS_CSS: &str = r#"
-        .settings-page { max-width: 880px; padding-bottom: 48px; }
-        .settings-page h1 { font-size: 32px; letter-spacing: -.6px; margin: 6px 0 24px; }
-        .settings-group { min-width: 0; border: 0; margin-bottom: 24px; }
-        .settings-group legend { font-size: 19px; font-weight: 650; margin-bottom: 10px; }
-        .settings-group p { margin: 0 0 12px; }
-        .settings-list { background: #fff; border: 1px solid #e5e5ea; border-radius: 12px; overflow: hidden; }
-        .setting-row { display: flex; align-items: center; gap: 16px; justify-content: space-between; min-height: 48px; padding: 10px 16px; cursor: pointer; }
-        .setting-row + .setting-row { border-top: 1px solid #e5e5ea; }
-        .font-select { max-width: 100%; font: inherit; color: inherit; padding: 5px 8px; background: #fff; border: 1px solid #909097; border-radius: 8px; }
-        html.dark-mode .font-select { background: #1f2430; border-color: #767680; }
-        html.dark-mode { color-scheme: dark; }
-        .source-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1px; background: #e5e5ea; }
-        .source-list .setting-row { background: #fff; border: 0; }
-        .setting-switch { appearance: none; flex: 0 0 auto; width: 40px; height: 24px; position: relative; border: 1px solid #909097; border-radius: 999px; background: #76767d; cursor: pointer; }
-        .setting-switch::before { content: ""; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; background: #fff; border-radius: 50%; }
-        .setting-switch:checked { background: #0071e3; border-color: #0071e3; }
-        .setting-switch:checked::before { transform: translateX(16px); }
-        .setting-switch:focus-visible { outline: 2px solid #0071e3; outline-offset: 3px; }
-        .settings-save { position: sticky; bottom: 0; padding: 12px 0; background: #f5f5f7; border-top: 1px solid #e5e5ea; }
-        .settings-save button { background: #0066ce; border-color: #0066ce; color: #fff; }
-        html.dark-mode .settings-list, html.dark-mode .setting-row, html.dark-mode .settings-save { border-color: #394154; }
-        html.dark-mode .source-list { background: #394154; }
-        html.dark-mode .settings-list:not(.source-list), html.dark-mode .source-list .setting-row { background: #1b1f27; }
-        html.dark-mode .settings-save { background: #111318; }
-        html.dark-mode .settings-save button { background: #0066ce; border-color: #0066ce; color: #fff; }
-        @media (max-width: 520px) { .source-list { grid-template-columns: 1fr; } }
-        @media (forced-colors: active) { .setting-switch { appearance: auto; width: auto; height: auto; } .setting-switch::before { display: none; } }
-    "#;
     let mut sources: Vec<_> = FEEDS.iter().collect();
     sources.sort_by_cached_key(|source| source.name.to_ascii_lowercase());
     let mut source_list = String::new();
     for source in sources {
         source_list.push_str(&format!(
-            r#"<label class="setting-row">{name}<input class="setting-switch" type="checkbox" role="switch" name="source:{name}" value="true"{checked}></label>"#,
+            r#"<label class="setting-row"><span>{name}</span><input class="setting-switch" type="checkbox" role="switch" name="source:{name}" value="true"{checked}></label>"#,
             name = esc(source.name),
             checked = if settings.source_enabled(source.name) { " checked" } else { "" },
         ));
@@ -1287,32 +1258,36 @@ fn render_settings(query: &PageQuery, settings: &ReaderSettings) -> Html<String>
         ));
     }
 
+    let back = feed_url(query.category.as_deref(), query.sort);
+    let masthead = render_masthead(&back, None, "");
+    let css = make_css() + NEWS_CSS + include_str!("settings.css");
+
     Html(format!(
         r#"<!DOCTYPE html>
         <html lang="en" data-font="{font}"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">
-        <title>Settings · News</title><style>{css}{SETTINGS_CSS}</style><script>{THEME_SCRIPT}</script></head>
-        <body><nav class="topbar"><div class="ti">
-            <a href="{back}" class="logo">News<i>.</i></a>
-            <button id="theme-btn" class="ctrl-btn" onclick="toggleTheme()">☾ Dark</button>
-        </div></nav>
-        <main class="main settings-page">
-            <a href="{back}" class="back">← Back to feed</a>
+        <title>Settings · News</title><style>{css}</style><script>{THEME_SCRIPT}</script></head>
+        <body class="news-page">
+        {masthead}
+        <main class="news-width settings-page">
+            <a href="{back}" class="back-to-feed"><span aria-hidden="true">←</span> Back to feed</a>
             <h1>Settings</h1>
             <form method="post" action="{action}">
-                <fieldset class="settings-group">
-                    <legend>Appearance</legend>
-                    <div class="settings-list">
-                        <label class="setting-row">Font<select class="font-select" id="reader-font" name="font">{font_options}</select></label>
-                    </div>
-                </fieldset>
-                <fieldset class="settings-group">
-                    <legend>Article previews</legend>
-                    <p>Unsupported articles can be read on the publisher’s site.</p>
-                    <div class="settings-list">
-                        <label class="setting-row">Show unsupported articles<input class="setting-switch" type="checkbox" role="switch" name="show_unsupported" value="true"{show}></label>
-                        <label class="setting-row">Open unsupported articles in browser<input class="setting-switch" type="checkbox" role="switch" name="open_unsupported" value="true"{open}></label>
-                    </div>
-                </fieldset>
+                <div class="settings-preferences">
+                    <fieldset class="settings-group">
+                        <legend>Appearance</legend>
+                        <div class="settings-list">
+                            <label class="setting-row"><span>Font</span><select class="font-select" id="reader-font" name="font">{font_options}</select></label>
+                        </div>
+                    </fieldset>
+                    <fieldset class="settings-group">
+                        <legend>Article previews</legend>
+                        <p>Unsupported articles can be read on the publisher’s site.</p>
+                        <div class="settings-list">
+                            <label class="setting-row"><span>Show unsupported articles</span><input class="setting-switch" type="checkbox" role="switch" name="show_unsupported" value="true"{show}></label>
+                            <label class="setting-row"><span>Open unsupported articles in browser</span><input class="setting-switch" type="checkbox" role="switch" name="open_unsupported" value="true"{open}></label>
+                        </div>
+                    </fieldset>
+                </div>
                 <fieldset class="settings-group">
                     <legend>Sources</legend>
                     <p>Choose which publishers appear in your feed.</p>
@@ -1328,9 +1303,8 @@ fn render_settings(query: &PageQuery, settings: &ReaderSettings) -> Html<String>
             }});
         </script>
         </body></html>"#,
-        css = make_css(),
         font = settings.font.id,
-        back = esc(&feed_url(query.category.as_deref(), query.sort)),
+        back = esc(&back),
         action = esc(&settings_url(query)),
         show = if settings.show_unsupported {
             " checked"
@@ -1347,19 +1321,22 @@ fn render_settings(query: &PageQuery, settings: &ReaderSettings) -> Html<String>
 
 const NEWS_CSS: &str = include_str!("news.css");
 
-fn render_masthead(settings_url: &str, extra_actions: &str) -> String {
+fn render_masthead(home_url: &str, settings_url: Option<&str>, extra_actions: &str) -> String {
+    let settings_link = settings_url
+        .map(|url| format!(r#"<a class="ctrl-btn" href="{}">Settings</a>"#, esc(url)))
+        .unwrap_or_default();
     format!(
         r#"<header class="topbar">
             <div class="ti news-width">
-                <a href="/" class="logo">News<i>.</i></a>
+                <a href="{home_url}" class="logo">News<i>.</i></a>
                 <div class="masthead-actions">
                     <button id="theme-btn" class="ctrl-btn" onclick="toggleTheme()">☾ Dark</button>
-                    <a class="ctrl-btn" href="{settings_url}">Settings</a>
+                    {settings_link}
                     {extra_actions}
                 </div>
             </div>
         </header>"#,
-        settings_url = esc(settings_url),
+        home_url = esc(home_url),
     )
 }
 
@@ -1540,7 +1517,7 @@ fn render_index(
         esc(&refresh_action),
         if refreshing { " disabled" } else { "" },
     );
-    let masthead = render_masthead(&settings_url(query), &refresh_control);
+    let masthead = render_masthead("/", Some(&settings_url(query)), &refresh_control);
     let page_js = r#"document.addEventListener('DOMContentLoaded', function() {
     if (document.querySelector('[data-refreshing]')) {
         async function checkRefresh() {
@@ -1761,7 +1738,7 @@ fn render_article(s: &Story, font: &ReaderFont) -> String {
             <main class="news-width article-shell">
                 <article>
                     <header class="article-header">
-                        <a class="article-back" href="/"><span aria-hidden="true">←</span> Back to feed</a>
+                        <a class="back-to-feed" href="/"><span aria-hidden="true">←</span> Back to feed</a>
                         <p class="article-category">{category}</p>
                         <h1 class="atitle">{title}</h1>
                         <div class="article-meta">
@@ -1778,7 +1755,7 @@ fn render_article(s: &Story, font: &ReaderFont) -> String {
         title = esc(&s.title),
         font = font.id,
         css = make_css() + NEWS_CSS + include_str!("article.css"),
-        masthead = render_masthead("/settings", ""),
+        masthead = render_masthead("/", Some("/settings"), ""),
         category = esc(&s.category),
         source = esc(&s.source_name),
         date = s.pub_date.map(time_tag).unwrap_or_default(),
@@ -1787,7 +1764,7 @@ fn render_article(s: &Story, font: &ReaderFont) -> String {
 }
 
 fn make_css() -> String {
-    let mut css: String = "body{font-family:var(--reader-font,sans-serif);background:#f5f5f7;color:#1d1d1f;line-height:1.5;-webkit-font-smoothing:antialiased;transition:background .2s,color .2s}*{margin:0;padding:0;box-sizing:border-box}.topbar{position:sticky;top:0;z-index:100;background:rgba(245,245,247,.85);backdrop-filter:blur(20px);border-bottom:1px solid #e5e5ea}.ti{max-width:1400px;margin:0 auto;padding:0 24px;height:56px;display:flex;align-items:center;justify-content:space-between}.logo{font-size:22px;font-weight:700;color:#1d1d1f;text-decoration:none;letter-spacing:-.5px}.logo i{color:#0071e3;font-style:normal}.ctrl-btn{font-family:inherit;background:#fff;border:1px solid #e5e5ea;border-radius:10px;padding:8px 12px;font-size:14px;cursor:pointer;color:#1d1d1f}.main{max-width:1400px;margin:0 auto;padding:24px}@media(max-width:768px){.main{padding:16px}}.back{display:inline-flex;align-items:center;gap:6px;color:#0071e3;text-decoration:none;font-weight:500;padding-right:16px}html.dark-mode body{background:#111318;color:#e5e7eb}html.dark-mode .topbar{background:rgba(17,19,24,.88);border-color:#2a2f3a}html.dark-mode .logo{color:#f3f4f6}html.dark-mode .ctrl-btn{background:#1f2430;border-color:#394154;color:#eef2ff}".into();
+    let mut css: String = "body{font-family:var(--reader-font,sans-serif);background:#f5f5f7;color:#1d1d1f;line-height:1.5;-webkit-font-smoothing:antialiased;transition:background .2s,color .2s}*{margin:0;padding:0;box-sizing:border-box}.topbar{position:sticky;top:0;z-index:100;background:rgba(245,245,247,.85);backdrop-filter:blur(20px);border-bottom:1px solid #e5e5ea}.ti{max-width:1400px;margin:0 auto;padding:0 24px;height:56px;display:flex;align-items:center;justify-content:space-between}.logo{font-size:22px;font-weight:700;color:#1d1d1f;text-decoration:none;letter-spacing:-.5px}.logo i{color:#0071e3;font-style:normal}.ctrl-btn{font-family:inherit;background:#fff;border:1px solid #e5e5ea;border-radius:10px;padding:8px 12px;font-size:14px;cursor:pointer;color:#1d1d1f}html.dark-mode body{background:#111318;color:#e5e7eb}html.dark-mode .topbar{background:rgba(17,19,24,.88);border-color:#2a2f3a}html.dark-mode .logo{color:#f3f4f6}html.dark-mode .ctrl-btn{background:#1f2430;border-color:#394154;color:#eef2ff}".into();
     for font in READER_FONTS {
         css.push_str(&format!(
             "html[data-font='{}']{{--reader-font:{}}}",

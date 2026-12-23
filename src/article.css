@@ -9,19 +9,8 @@
     margin-inline: auto;
 }
 
-.article-back {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
+.article-shell .back-to-feed {
     margin-bottom: 32px;
-    color: var(--muted);
-    font-size: .875rem;
-    font-weight: 600;
-    text-decoration: none;
-}
-
-.article-back:hover {
-    color: var(--accent);
 }
 
 .article-category {
@@ -125,7 +114,7 @@
         padding-top: 21px;
     }
 
-    .article-back {
+    .article-shell .back-to-feed {
         margin-bottom: 24px;
     }
 
